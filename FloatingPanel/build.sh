@@ -9,24 +9,28 @@ if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --test ) ]]; then
     echo "Usage: $0 [--test]" >&2
     exit 2
 fi
-build="../Clawd Float.app"
+temp=$(mktemp -d)
+trap 'python3 -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$temp"' EXIT
+build="$temp/Clawd Float.app"
+mkdir -p "$build/Contents/MacOS"
+cp Info.plist "$build/Contents/"
 opts=(-O)
 if [[ "${1:-}" == "--test" ]]; then
-    temp=$(mktemp -d)
-    trap 'rm -rf "$temp"' EXIT
-    build="$temp/Clawd Test.app"
     opts=(-D TEST test.swift)
-    python3 fixture.py > "$temp/sample.html"
-fi
-mkdir -p "$build/Contents/"{MacOS,Resources}
-cp Info.plist "$build/Contents/"
-if [[ "${1:-}" == "--test" ]]; then
     plutil -replace CFBundleIdentifier -string local.clawdstudio.float.tests "$build/Contents/Info.plist"
 fi
-cp panel.js "$build/Contents/Resources/"
-swiftc main.swift "${opts[@]}" -o "$build/Contents/MacOS/ClawdFloat"
+swiftc main.swift Model.swift Views.swift "${opts[@]}" -o "$build/Contents/MacOS/ClawdFloat"
 codesign --force --sign - "$build"
 codesign --verify --strict "$build"
 if [[ "${1:-}" == "--test" ]]; then
-    "$build/Contents/MacOS/ClawdFloat" "$temp/sample.html"
+    python3 -IB fixture.py "$build/Contents/MacOS/ClawdFloat"
+else
+    if [[ -e "../Clawd Float.app" ]]; then
+        [[ -f "../Clawd Float.app/Contents/MacOS/ClawdFloat" && ! -L "../Clawd Float.app" ]] || exit 1
+        mv "../Clawd Float.app" "$temp/previous.app"
+    fi
+    if ! mv "$build" "../Clawd Float.app"; then
+        [[ ! -e "$temp/previous.app" ]] || mv "$temp/previous.app" "../Clawd Float.app"
+        exit 1
+    fi
 fi

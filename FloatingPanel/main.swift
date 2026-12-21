@@ -1,201 +1,231 @@
-import Cocoa
-import WebKit
-
-let home = URL(string: "http://127.0.0.1:23338/")!
-let width: CGFloat = 356
+import AppKit
+import SwiftUI
 
 final class HUD: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    weak var board: Board?
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
-            switch event.charactersIgnoringModifiers {
-            case "w": orderOut(nil); return true
-            case "q": NSApp.terminate(nil); return true
-            default: break
-            }
+        guard let board, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command else {
+            return super.performKeyEquivalent(with:event)
         }
-        return super.performKeyEquivalent(with: event)
+        switch event.charactersIgnoringModifiers {
+        case "w": orderOut(nil)
+        case "q": NSApp.terminate(nil)
+        case "n": board.edit()
+        case "1": board.select(.sessions)
+        case "2": board.select(.todos)
+        case "k": board.dismiss()
+        default:
+            if let editor = firstResponder as? NSTextView {
+                switch event.charactersIgnoringModifiers {
+                case "a": editor.selectAll(nil)
+                case "v": editor.paste(nil)
+                case "c": editor.copy(nil)
+                case "x": editor.cut(nil)
+                case "z": editor.undoManager?.undo()
+                default: return super.performKeyEquivalent(with:event)
+                }
+            } else { return super.performKeyEquivalent(with:event) }
+        }
+        return true
+    }
+    override func cancelOperation(_ sender:Any?) {
+        if board?.draft != nil || board?.deleteTarget != nil { board?.cancel() }
+        else { board?.dismiss() }
     }
 }
 
-final class Grip: NSView {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
-    override func mouseDown(with event: NSEvent) {
-        NSCursor.closedHand.push()
-        window?.performDrag(with: event)
-        NSCursor.pop()
-    }
+final class FirstClick: NSHostingView<BoardView> {
+    override func acceptsFirstMouse(for event:NSEvent?) -> Bool { true }
 }
 
-final class PanelApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
-    let panel = HUD(contentRect: NSRect(x: 0, y: 0, width: width, height: 96),
-                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    var web: WKWebView!
-    let grip = Grip()
-    var requested: CGFloat = 96
-    var retry: Timer?
-    let offline = NSTextField(wrappingLabelWithString: "正在连接 Clawd Studio…")
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
+@MainActor
+final class PanelApp: NSObject, NSApplicationDelegate {
+    let panel = HUD(contentRect:NSRect(x:0,y:0,width:214,height:38),styleMask:[.borderless,.nonactivatingPanel],
+                    backing:.buffered,defer:false)
+    let board = Board()
+    let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
+    private var anchor = NSPoint.zero
+    private var dragging = false
+    private var blocked = false
+    private var lastInside: Bool?
+    private var changedAt = ProcessInfo.processInfo.systemUptime
+    private var hoverTimer: Timer?
+    private var lastMode: Mode = .compact
+    private var allowHover = !UserDefaults.standard.bool(forKey:"clickOnly")
+    private let hoverItem = NSMenuItem(title:"悬停自动展开",action:#selector(changeHover),keyEquivalent:"")
+    private var screen: NSScreen {
+        NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.screens[0]
+    }
+    func applicationDidFinishLaunching(_ notification:Notification) {
         let menu = NSMenu()
-        for (name, action) in [("显示 / 隐藏悬浮窗", #selector(toggle)), ("移回主屏右上角", #selector(reset)),
-                               ("打开网页版", #selector(browser)), ("退出悬浮窗", #selector(quit))] {
-            menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
+        for (title, action) in [("显示 / 隐藏",#selector(toggle)),("固定展开",#selector(pin)),("收成灵动岛",#selector(fold)),
+                                ("移回屏幕顶部",#selector(reset)),("添加任务…",#selector(add)),
+                                ("打开网页版",#selector(browser)),("退出 Clawd Float",#selector(quit))] {
+            if action == #selector(reset) {
+                hoverItem.target = self
+                hoverItem.state = allowHover ? .on : .off
+                menu.addItem(hoverItem)
+            }
+            if action == #selector(add) || action == #selector(quit) { menu.addItem(.separator()) }
+            menu.addItem(withTitle:title,action:action,keyEquivalent:"").target = self
         }
-        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Clawd Studio")
+        item.button?.image = NSImage(systemSymbolName:"rectangle.on.rectangle",accessibilityDescription:"Clawd Studio")
         item.button?.toolTip = "Clawd Studio"
         item.menu = menu
-        panel.title = "Clawd Studio"
+        panel.title = "Clawd Float"
+        panel.board = board
         panel.isFloatingPanel = true
         panel.level = .floating
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.delegate = self
-        let root = panel.contentView!
+        panel.isReleasedWhenClosed = false
+        panel.acceptsMouseMovedEvents = true
+        let root = FirstClick(rootView:BoardView(board:board))
+        root.sizingOptions = []
         root.wantsLayer = true
-        root.layer?.cornerRadius = 16
-        root.layer?.masksToBounds = true
-        root.layer?.backgroundColor = NSColor(red: 0.985, green: 0.974, blue: 0.95, alpha: 1).cgColor
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let script = try! String(contentsOf: Bundle.main.url(forResource: "panel", withExtension: "js")!, encoding: .utf8)
-        config.userContentController.add(self, name: "panel")
-        config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        web = WKWebView(frame: root.bounds, configuration: config)
-        web.autoresizingMask = [.width, .height]
-        web.navigationDelegate = self
-        web.isHidden = true
-        root.addSubview(web)
-        offline.frame = root.bounds.insetBy(dx: 16, dy: 18)
-        offline.autoresizingMask = [.width, .height]
-        offline.textColor = .darkGray
-        offline.alignment = .center
-        root.addSubview(offline)
-        grip.frame = NSRect(x: 0, y: root.bounds.height - 48, width: 166, height: 48)
-        grip.autoresizingMask = [.minYMargin]
-        grip.toolTip = "按住拖动悬浮窗"
-        root.addSubview(grip)
-        restore()
+        panel.contentView = root
+        board.layout = { [weak self] in self?.layout() }
+        #if !TEST
+        board.showEditor = { [weak self] in self?.panel.makeKeyAndOrderFront(nil) }
+        #endif
+        board.dismiss = { [weak self] in self?.fold() }
+        board.reposition = { [weak self] in self?.reset() }
+        board.drag = { [weak self] event in self?.drag(event) }
+        anchor = defaultAnchor()
         #if TEST
+        layout()
+        panel.alphaValue = 0
         runChecks()
-        web.loadHTMLString(try! String(contentsOfFile: CommandLine.arguments[1], encoding: .utf8), baseURL: home)
         #else
+        if let point = UserDefaults.standard.string(forKey:"islandAnchor") {
+            let saved = NSPointFromString(point)
+            if NSScreen.screens.contains(where:{ $0.frame.contains(saved) }) { anchor = saved }
+        }
+        layout()
         panel.orderFrontRegardless()
-        load()
+        hoverTimer = Timer.scheduledTimer(withTimeInterval:0.09,repeats:true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.track(NSEvent.mouseLocation, now:ProcessInfo.processInfo.systemUptime) }
+        }
+        Task {
+            while !Task.isCancelled {
+                await board.tick()
+                await board.refresh()
+                try? await Task.sleep(for:.seconds(panel.isVisible || board.focus != nil ? 1 : 5))
+            }
+        }
         #endif
     }
 
-    func load() {
-        retry?.invalidate()
-        web.load(URLRequest(url: home, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5))
-    }
-    func disconnected() {
-        offline.stringValue = "本机面板服务未连接，正在重试…\n若服务已关闭，请在终端运行 agy-start"
-        offline.isHidden = false
-        web.isHidden = true
-        resize(96)
-        retry?.invalidate()
-        retry = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
-            Task { @MainActor in self?.load() }
-        }
-    }
-    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { disconnected() }
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { disconnected() }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { load() }
-    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        decisionHandler(action.request.url == home && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
+    private func defaultAnchor() -> NSPoint {
+        let b = NSScreen.screens[0].visibleFrame
+        return NSPoint(x:b.midX,y:b.maxY-7)
     }
 
-    func userContentController(_ controller: WKUserContentController, didReceive msg: WKScriptMessage) {
-        guard msg.frameInfo.isMainFrame, msg.frameInfo.request.url == home else { return }
-        if let height = msg.body as? CGFloat, height.isFinite {
-            offline.isHidden = true
-            web.isHidden = false
-            resize(min(680, max(52, ceil(height))))
-        } else if let action = msg.body as? String {
-            switch action {
-            case "report": openReport()
-            case "hide": panel.orderOut(nil)
-            default: break
-            }
-        }
-    }
-
-    func openReport() {
-        let base = FileManager.default.homeDirectoryForCurrentUser
-        let config = base.appendingPathComponent(".config/clawd-studio/config.json")
-        struct Settings: Decodable { let daily_dir: String? }
-        let settings = try? JSONDecoder().decode(Settings.self, from: Data(contentsOf: config))
-        let path = (settings?.daily_dir ?? "~/clawd-daily") as NSString
-        let dir = URL(fileURLWithPath: path.expandingTildeInPath)
-        let format = DateFormatter()
-        format.locale = Locale(identifier: "en_US_POSIX")
-        format.dateFormat = "yyyy-MM-dd"
-        let file = dir.appendingPathComponent(format.string(from: Date()) + ".html")
-        if FileManager.default.fileExists(atPath: file.path) {
-            NSWorkspace.shared.open(file)
-        } else {
-            web.evaluateJavaScript("window.noReport()")
-        }
-    }
-
-    func restore() {
-        if let point = UserDefaults.standard.string(forKey: "topLeft") {
-            let saved = NSPointFromString(point)
-            if let screen = NSScreen.screens.first(where: { $0.frame.contains(saved) }) {
-                place(saved, on: screen)
-                return
-            }
-        }
-        positionDefault()
-    }
-    func positionDefault() {
-        guard let screen = NSScreen.screens.first else { return }
-        let frame = screen.visibleFrame
-        place(NSPoint(x: frame.maxX - width - 18, y: frame.maxY - 18), on: screen)
-    }
-    func place(_ point: NSPoint, on screen: NSScreen) {
-        let bounds = screen.visibleFrame.insetBy(dx: 5, dy: 5)
-        let h = min(requested, bounds.height)
-        let x = max(bounds.minX, min(point.x, bounds.maxX - width))
-        let y = max(bounds.minY, min(point.y, bounds.maxY) - h)
-        let frame = NSRect(x: x, y: y, width: width, height: h)
+    func layout() {
+        guard !dragging else { return }
+        let b = screen.visibleFrame.insetBy(dx:6,dy:6)
+        let limit = min(630, b.height)
+        if limit != board.maxHeight { board.maxHeight = limit }
+        let size = board.size
+        let x = max(b.minX,min(anchor.x - size.width/2,b.maxX - size.width))
+        let y = max(b.minY,min(anchor.y,b.maxY) - size.height)
+        let frame = NSRect(origin:NSPoint(x:x.rounded(),y:y.rounded()),size:size)
         if panel.frame != frame {
-            panel.setFrame(frame, display: true)
+            panel.setFrame(frame,display:true)
             panel.invalidateShadow()
         }
+        if (board.mode == .compact) != (lastMode == .compact) && panel.isVisible &&
+            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let effect = CABasicAnimation(keyPath:"opacity")
+            effect.fromValue = 0.48
+            effect.toValue = 1
+            effect.duration = 0.16
+            panel.contentView?.layer?.add(effect,forKey:"reveal")
+            if board.mode != .compact {
+                let reveal = CABasicAnimation(keyPath:"transform")
+                let origin = CATransform3DMakeTranslation(size.width * 0.055, panel.contentView?.isFlipped == true ? 0 : size.height * 0.11, 0)
+                reveal.fromValue = CATransform3DScale(origin,0.89,0.89,1)
+                reveal.toValue = CATransform3DIdentity
+                reveal.duration = 0.19
+                reveal.timingFunction = CAMediaTimingFunction(name:.easeOut)
+                panel.contentView?.layer?.add(reveal,forKey:"expand")
+            }
+        }
+        lastMode = board.mode
     }
-    func resize(_ height: CGFloat) {
-        requested = height
-        if let screen = panel.screen ?? NSScreen.main {
-            place(NSPoint(x: panel.frame.minX, y: panel.frame.maxY), on: screen)
+    private func drag(_ event:NSEvent) {
+        dragging = true
+        panel.performDrag(with:event)
+        dragging = false
+        let b = (panel.screen ?? screen).visibleFrame.insetBy(dx:7,dy:7)
+        let f = panel.frame
+        var x = f.midX
+        var y = f.maxY
+        if abs(x - b.midX) < 32 { x = b.midX }
+        if f.minX < b.minX + 20 { x = b.minX + 1 }
+        if f.maxX > b.maxX - 20 { x = b.maxX - 1 }
+        if y > b.maxY - 26 { y = b.maxY }
+        if f.minY < b.minY + 20 { y = b.minY + 38 }
+        anchor = NSPoint(x:min(b.maxX,max(x,b.minX)),y:min(b.maxY,max(y,b.minY)))
+        UserDefaults.standard.set(NSStringFromPoint(anchor),forKey:"islandAnchor")
+        if board.mode != .compact { board.setMode(.pinned) }
+        layout()
+    }
+    func track(_ point:NSPoint, now:TimeInterval) {
+        guard panel.isVisible, !dragging, allowHover else { return }
+        let inside = panel.frame.insetBy(dx:-2,dy:-2).contains(point)
+        if lastInside != inside {
+            lastInside = inside
+            changedAt = now
+        }
+        if !inside { blocked = false }
+        guard !blocked, NSEvent.pressedMouseButtons == 0 else { return }
+        if inside && board.mode == .compact && now - changedAt >= 0.18 {
+            board.setMode(.peek)
+        } else if !inside && board.mode == .peek && now - changedAt >= 0.55 &&
+                    board.draft == nil && board.deleteTarget == nil && !board.saving {
+            board.setMode(.compact)
         }
     }
-    func windowDidMove(_ note: Notification) {
-        #if !TEST
-        UserDefaults.standard.set(NSStringFromPoint(NSPoint(x: panel.frame.minX, y: panel.frame.maxY)), forKey: "topLeft")
-        #endif
+    func applicationDidChangeScreenParameters(_ notification:Notification) {
+        if !NSScreen.screens.contains(where:{ $0.frame.contains(anchor) }) { anchor = defaultAnchor() }
+        layout()
     }
-    func applicationDidChangeScreenParameters(_ notification: Notification) { restore() }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        panel.orderFrontRegardless()
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool {
+        pin()
         return true
     }
-    @objc func reset() { positionDefault(); panel.orderFrontRegardless() }
+    @objc func changeHover() {
+        allowHover.toggle()
+        hoverItem.state = allowHover ? .on : .off
+        UserDefaults.standard.set(!allowHover,forKey:"clickOnly")
+        if !allowHover && board.mode == .peek { pin() }
+    }
+    @objc func fold() {
+        blocked = true
+        board.setMode(.compact)
+        panel.resignKey()
+    }
+    @objc func pin() { board.setMode(.pinned); panel.orderFrontRegardless() }
+    @objc func reset() {
+        anchor = defaultAnchor()
+        UserDefaults.standard.removeObject(forKey:"islandAnchor")
+        layout()
+        panel.orderFrontRegardless()
+    }
     @objc func toggle() { if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() } }
-    @objc func browser() { NSWorkspace.shared.open(home) }
+    @objc func add() { pin(); board.edit() }
+    @objc func browser() { NSWorkspace.shared.open(Service.base) }
     @objc func quit() { NSApp.terminate(nil) }
 }
 
 let app = NSApplication.shared
-let delegate = PanelApp()
+let delegate = MainActor.assumeIsolated { PanelApp() }
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()

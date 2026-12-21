@@ -1,22 +1,41 @@
-"""Exercise the installed page layout without using the service or any user data."""
-import ast
+"""Test a native build against a loopback HUD with a private database and HOME."""
 from pathlib import Path
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 
-source = Path('../scripts/agy-hud-web').read_text()
-page = next(ast.literal_eval(n.value) for n in ast.parse(source).body
-            if isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'HTML_PAGE')
-assert '<head>' in page
-print(page.replace('<head>', '''<head>
-<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
-<script>
-const example = {
- sessions: [{id:'example', source:'codex', task:'测试会话', workspace:'Project', status:'RUNNING'}],
- todos: ['核对首页文案', '优化卡片间距', '提交测试记录', '整理图标', '测试窄屏布局', '更新说明文档', '运行测试'].map(
-   (title, i) => ({id:i+1,title,priority:i===6?'P2':'P1',status:i===6?'done':'todo',is_daily:i===5}))
-};
-window.fetch = async (url, opts) => {
- if (url === '/api/todo/add') example.todos.push({id:8,title:JSON.parse(opts.body).title,priority:'P1',status:'todo'});
- if (url === '/api/todo/toggle') example.todos.find(t => t.id === JSON.parse(opts.body).id).status='done';
- return {ok:true,json:async () => example};
-};
-</script>''', 1))
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    os.environ["HOME"] = str(root)
+    os.environ["CLAWD_DAILY_DIR"] = str(root / "daily")
+    scripts = root / ".gemini/config/scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy("../scripts/clawd_daily_db.py", scripts)
+    hud = runpy.run_path("../scripts/agy-hud-web")
+    db = hud["db"]
+    assert db.DB_PATH.is_relative_to(root) and hud["STATE_FILE"].is_relative_to(root)
+    db.send_desktop_notify = lambda *_args, **_kw: None
+    for index, title in enumerate(["整理交付说明", "完善侧栏折叠动效", "核对面板布局", "同步设计规范", "更新工作记录"]):
+        tid = db.add_task(title, ["P0", "P1", "P1", "P2", "P2"][index],
+                          "18:00" if index == 0 else "", index == 3)
+    db.toggle_task(tid)
+    sessions = [
+        dict(id=str(i), source=source, task=task, status=status, workspace=ws,
+             updatedAt=time.time(), statusSince=time.time()-82, unread=status=="DONE")
+        for i, (source, task, status, ws) in enumerate([
+            ("codex","检查桌面面板的折叠与展开交互","RUNNING","Clawd Studio"),
+            ("antigravity","同步今日的设计稿与进度","BG_WAIT","Design"),
+            ("codex","补充使用说明和示例","DONE","Notes")])
+    ]
+    hud["STATE_FILE"].parent.mkdir(exist_ok=True)
+    hud["STATE_FILE"].write_text(json.dumps({"sessions":{s["id"]: s for s in sessions}}))
+    with hud["ThreadingHTTPServer"](("127.0.0.1", 0), hud["Handler"]) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        subprocess.run([sys.argv[1], str(server.server_port)], check=True, timeout=45)
+        server.shutdown()
