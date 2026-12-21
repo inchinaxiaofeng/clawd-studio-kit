@@ -35,6 +35,27 @@ chmod +x install.sh uninstall.sh
 
 ---
 
+## macOS 原生悬浮窗（可选）
+
+如果已安装套件，可用 [Clawd Float](FloatingPanel/) 将本机网页面板置顶。它使用 Swift、AppKit 的 `NSPanel` 和 `WKWebView`，与网页版共用本机服务和数据。需要 macOS 桌面环境、Xcode Command Line Tools（含 Swift 编译器）以及 Python 3。
+
+在仓库根目录运行以下命令。若 `http://127.0.0.1:23338/` 已可访问，可跳过 `agy-start`。
+
+```bash
+agy-start
+./FloatingPanel/build.sh
+open "./Clawd Float.app"
+```
+
+之后可直接双击仓库根目录中的 `Clawd Float.app`。构建脚本只生成本地签名的应用，不改动 Hook、登录项或日报定时任务。
+
+- 拖动左上角标题调整位置。右上角箭头可折叠和展开，点击标签可切换会话与待办。
+- 菜单栏的双矩形图标提供显示、隐藏、移回主屏、打开网页版和退出操作。退出悬浮窗后，本机服务仍会运行。
+- 悬浮窗的「打开日报」只打开当天已有的 HTML 文件。网页版保留原有的生成和润色入口。
+- 若提示服务未连接，请检查本机面板是否已启动。悬浮窗会自动重试。
+
+开发时可运行 `./FloatingPanel/build.sh --test`。测试直接从仓库的 `scripts/agy-hud-web` 提取页面并模拟接口，检查标签切换、折叠、展开和待办操作，无需连接真实服务。若修改网页结构，请同步检查 `FloatingPanel/panel.js` 中的选择器。
+
 ## 常用命令
 
 ```bash
