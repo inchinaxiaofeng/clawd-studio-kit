@@ -10,6 +10,11 @@ struct Session: Decodable, Identifiable, Equatable {
     var createdAt: Double?
     var lastEvent: String?
     var target: CodexTarget?
+    var inputRequested = false
+    var waiting: Bool {
+        inputRequested || ["WAITING_FOR_INPUT","WAITING_FOR_USER","WAITING_INPUT","AWAITING_USER_INPUT","WAITING_FOR_APPROVAL"].contains(status)
+            || lastEvent == "PermissionRequest"
+    }
     enum CodingKeys: String, CodingKey {
         case id, status, source, workspace, workspacePath, createdAt, lastEvent, task, unread, statusSince, updatedAt
     }
@@ -17,8 +22,9 @@ struct Session: Decodable, Identifiable, Equatable {
     var unread: Bool?
     var statusSince: Double?
     var updatedAt: Double?
-    var active: Bool { status == "RUNNING" || status == "BG_WAIT" }
+    var active: Bool { !waiting && (status == "RUNNING" || status == "BG_WAIT") }
     var label: String {
+        if waiting { return lastEvent == "PermissionRequest" || status == "WAITING_FOR_APPROVAL" ? "待批准" : "待回复" }
         switch status {
         case "RUNNING": return "运行中"
         case "BG_WAIT": return "后台中"
@@ -69,6 +75,7 @@ struct Todo: Codable, Identifiable, Equatable {
 struct Snapshot: Decodable, Equatable {
     var sessions: [Session] = []
     var todos: [Todo] = []
+    var waiting: Int { sessions.filter(\.waiting).count }
     var running: Int { sessions.filter(\.active).count }
     var unread: Int { sessions.filter { $0.unread == true }.count }
     var remaining: Int { todos.filter { !$0.done }.count }
@@ -115,6 +122,7 @@ final class LocalOnly: NSObject, URLSessionTaskDelegate {
 }
 
 struct Service {
+    private let monitor = InputMonitor()
     #if TEST
     static let base = URL(string: "http://127.0.0.1:\(CommandLine.arguments[1])/")!
     #else
@@ -136,13 +144,7 @@ struct Service {
     }
     func snapshot() async throws -> Snapshot {
         var snapshot = try JSONDecoder().decode(Snapshot.self, from: await request("state"))
-        if snapshot.sessions.contains(where: \.isCodex) {
-            let index = CodexThreads()
-            for i in snapshot.sessions.indices where snapshot.sessions[i].isCodex {
-                let target = index.resolve(snapshot.sessions[i])
-                snapshot.sessions[i].target = target
-            }
-        }
+        snapshot.sessions = await monitor.enrich(snapshot.sessions)
         return snapshot
     }
     func post(_ path: String, _ payload: [String:Any]) async throws {
@@ -185,6 +187,9 @@ struct Service {
 final class Board: ObservableObject {
     let service = Service()
     @Published var state = Snapshot()
+    @Published var enlarged = false
+    @Published var reportPrompt = false
+    @Published var generating = false
     @Published var mode: Mode = .compact
     @Published var tab: Tab = .sessions
     @Published var online: Bool?
@@ -256,8 +261,15 @@ final class Board: ObservableObject {
         if focus != nil { h += 38 }
         if deleteTarget != nil { h += 45 }
         if message != nil || notice != nil || online == false { h += 35 }
+        if reportPrompt { h += 90 }
+        if enlarged { return NSSize(width:540,height:maxHeight) }
         return NSSize(width: 380, height: min(h, maxHeight))
     }
+    func reveal() {
+        if state.waiting > 0 && draft == nil && deleteTarget == nil { select(.sessions) }
+        else { setMode(.expanded) }
+    }
+    func toggleSize() { enlarged.toggle(); layout() }
     func select(_ tab: Tab) {
         if tab != self.tab && draft != nil { hint("请先保存或取消编辑"); return }
         self.tab = tab
@@ -268,6 +280,7 @@ final class Board: ObservableObject {
         setMode(.expanded)
     }
     func setMode(_ value: Mode) {
+        if value == .compact { reportPrompt = false }
         if mode == .compact && value != .compact { openingClawd() }
         mode = value
         layout()
@@ -304,9 +317,12 @@ final class Board: ObservableObject {
         if notices.isEmpty { layout() } else { announce(notices.removeFirst()) }
     }
     func apply(_ next: Snapshot) {
+        for pending in next.sessions where pending.waiting && !state.sessions.contains(where:{ $0.id == pending.id && $0.waiting }) {
+            announce("\(pending.project.isEmpty ? pending.client : pending.project) · \(pending.label)")
+        }
         for finished in next.sessions.filter({ s in
             (s.status == "DONE" || s.status == "ERROR") &&
-            state.sessions.contains(where: { $0.id == s.id && $0.active })
+            state.sessions.contains(where: { $0.id == s.id && ($0.active || $0.waiting) })
         }) {
             announce("\(finished.client) · \(finished.project) \(finished.label)")
         }
@@ -452,15 +468,77 @@ final class Board: ObservableObject {
         announce("专注完成 · 休息一下")
         await mutate { [self] in try await service.post("todo/pomo", ["id":f.id]) }
     }
-    func openReport() {
+    #if TEST
+    var openDocument: (URL) -> Bool = { _ in false }
+    var generate: (String) async -> Bool = { _ in false }
+    #else
+    var openDocument: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    var generate: (String) async -> Bool = { day in
+        await Task.detached(priority:.utility) {
+            let process = Process()
+            process.executableURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".local/bin/clawd-daily-recap")
+            process.arguments = ["--date",day,"--skip-if-exists","--no-notify"]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + (env["PATH"] ?? "/usr/bin:/bin")
+            process.environment = env
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do { try process.run() } catch { return false }
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }.value
+    }
+    #endif
+    var reportDirectory: URL {
+        #if TEST
+        return URL(fileURLWithPath:ProcessInfo.processInfo.environment["CLAWD_DAILY_DIR"]!)
+        #else
         struct Settings: Decodable { let daily_dir: String? }
         let config = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/clawd-studio/config.json")
         let settings = try? JSONDecoder().decode(Settings.self, from: Data(contentsOf: config))
         let dir = ((settings?.daily_dir ?? "~/clawd-daily") as NSString).expandingTildeInPath
+        return URL(fileURLWithPath:dir)
+        #endif
+    }
+    var todayReport: URL {
         let format = DateFormatter()
         format.locale = Locale(identifier:"en_US_POSIX")
         format.dateFormat = "yyyy-MM-dd"
-        let file = URL(fileURLWithPath:dir).appendingPathComponent(format.string(from:Date()) + ".html")
-        if !FileManager.default.fileExists(atPath:file.path) || !NSWorkspace.shared.open(file) { hint("今天还没有生成日报") }
+        return reportDirectory.appendingPathComponent(format.string(from:Date()) + ".html")
+    }
+    func feedback(_ text:String) {
+        if mode == .compact { announce(text) } else { hint(text) }
+    }
+    func openReport() {
+        guard !generating else { return }
+        let file = todayReport
+        if FileManager.default.fileExists(atPath:file.path) {
+            reportPrompt = false
+            if openDocument(file) { dismiss() } else { hint("日报打开失败，请检查浏览器设置") }
+        } else {
+            reportPrompt.toggle()
+            layout()
+        }
+    }
+    func generateReport() async {
+        guard reportPrompt, !generating else { return }
+        reportPrompt = false
+        generating = true
+        layout()
+        defer { generating = false; layout() }
+        let file = todayReport
+        guard await generate(file.deletingPathExtension().lastPathComponent) else {
+            feedback("生成失败，请检查日报脚本和 Codex 登录状态")
+            return
+        }
+        let md = file.deletingPathExtension().appendingPathExtension("md")
+        let result = FileManager.default.fileExists(atPath:file.path) ? file : md
+        guard FileManager.default.fileExists(atPath:result.path), openDocument(result) else {
+            feedback("未能打开日报，请检查日报目录")
+            return
+        }
+        feedback("日报已打开")
     }
 }

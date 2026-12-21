@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
         index.executescript("""
             CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT,
                 cwd TEXT, created_at INTEGER, updated_at INTEGER, attached_thread_parent_id TEXT,
-                source TEXT, originator TEXT);
+                source TEXT, originator TEXT, title TEXT);
             CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
         """)
         for number, cwd in [(1, "/work/shared"), (3, "/work/shared"), (4, "/work/only"),
@@ -37,12 +37,16 @@ with tempfile.TemporaryDirectory() as tmp:
             file = codex / ("rollout-test-" + uid(number) + ".jsonl")
             if number != 5:
                 file.touch()
-            index.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?)",
+            index.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?,?)",
                           (uid(number), number == 6, str(file), cwd, 1000, 1100, uid(4) if number == 7 else None,
                            "exec" if number == 15 else "vscode",
-                           {14: "codex-tui", 15: "codex_exec"}.get(number, "Codex Desktop")))
+                           {14: "codex-tui", 15: "codex_exec"}.get(number, "Codex Desktop"), "确认下一步"))
         index.execute("INSERT INTO thread_spawn_edges VALUES (?,?)", (uid(1),uid(8)))
         index.executemany("INSERT INTO thread_spawn_edges VALUES (?,?)", [(uid(9),uid(10)), (uid(10),uid(9))])
+    with sqlite3.connect(codex / "thread_history_1.sqlite") as history:
+        history.execute("CREATE TABLE thread_turns (thread_id TEXT, turn_id TEXT, rollout_byte_offset INTEGER, started_at INTEGER, status TEXT, rollout_ordinal INTEGER)")
+        history.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?)", (uid(4), "turn4", 0, int(time.time()), "inProgress", 1))
+        history.execute("INSERT INTO thread_turns VALUES (?,?,?,?,?,?)", (uid(1), "turn1", 0, int(time.time()), "inProgress", 1))
     scripts = root / ".gemini/config/scripts"
     scripts.mkdir(parents=True)
     shutil.copy("../scripts/clawd_daily_db.py", scripts)

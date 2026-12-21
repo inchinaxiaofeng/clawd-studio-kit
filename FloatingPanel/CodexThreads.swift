@@ -50,10 +50,11 @@ final class CodexThreads {
         #endif
     }
 
-    init(home: URL = CodexThreads.home) {
+    init(home: URL = CodexThreads.home, history: Bool = false) {
+        let prefix = history ? "thread_history" : "state"
         let files = (try? FileManager.default.contentsOfDirectory(at:home,includingPropertiesForKeys:nil)) ?? []
         guard let index = files.filter({
-            $0.lastPathComponent.range(of:#"^state_[0-9]+\.sqlite$"#,options:.regularExpression) != nil
+            $0.lastPathComponent.range(of:"^"+prefix+#"_[0-9]+\.sqlite$"#,options:.regularExpression) != nil
         }).max(by:{ $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
         else { return }
         let path = FileManager.default.fileExists(atPath:index.path+"-wal") ? index.path : index.absoluteString+"?mode=ro&immutable=1"
@@ -65,7 +66,7 @@ final class CodexThreads {
     }
     deinit { sqlite3_close(db) }
 
-    private func query(_ sql:String, _ key:String) -> [[String]]? {
+    func query(_ sql:String, _ key:String) -> [[String]]? {
         guard let db else { return nil }
         var statement:OpaquePointer?
         defer { sqlite3_finalize(statement) }
@@ -84,7 +85,7 @@ final class CodexThreads {
         }
     }
 
-    private func persisted(_ id:String, path:String) -> Bool {
+    func persisted(_ id:String, path:String) -> Bool {
         guard let uuid = UUID(uuidString:id), uuid.uuidString.lowercased() == id,
               path.hasPrefix("/"), path.hasSuffix("-" + id + ".jsonl") else { return false }
         return FileManager.default.isReadableFile(atPath:path)

@@ -32,6 +32,7 @@ final class SharedIsland: NSObject {
     private var previousFrame: NSRect?
     private var previousVisible = false
     private var previousExpanded = false
+    private var pendingShow: Task<Void,Never>?
     private var suppressUntil: TimeInterval = 0
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -54,6 +55,7 @@ final class SharedIsland: NSObject {
         publish(force:true)
     }
     func stop() {
+        pendingShow?.cancel()
         timer?.invalidate()
         center.removeObserver(self)
         publish(force:true,exiting:true)
@@ -93,6 +95,7 @@ final class SharedIsland: NSObject {
     }
     func receive(_ info:[AnyHashable:Any], at time:TimeInterval) {
         guard let app, let next = MailPresence(info) else { return }
+        if next.expanded { pendingShow?.cancel(); pendingShow = nil }
         received = time
         let prior = app.board.mail
         guard next != prior else { return }
@@ -111,15 +114,28 @@ final class SharedIsland: NSObject {
     }
     func toggleMail() {
         guard let app, let mail = app.board.mail else { return }
-        if app.board.mode != .compact { app.fold() }
-        command(show:!mail.expanded)
+        let fromPanel = app.board.mode != .compact
+        if fromPanel { app.fold() }
+        let show = fromPanel || !mail.expanded
+        command(show:show)
+        if show {
+            pendingShow = Task { [weak self] in
+                try? await Task.sleep(for:.seconds(2.5))
+                guard !Task.isCancelled, let self, let app = self.app, app.board.mail?.expanded != true else { return }
+                self.pendingShow = nil
+                if fromPanel && app.panel.isVisible && app.board.mode == .compact { app.board.setMode(.expanded) }
+                app.board.feedback("邮箱未响应，请检查 Agent Mail Float")
+            }
+        }
     }
     func yieldMailIfNeeded() {
-        guard app?.board.mail?.expanded == true else { return }
+        guard app?.board.mail?.expanded == true || pendingShow != nil else { return }
         command(show:false)
     }
     private func command(show:Bool) {
         guard let app else { return }
+        pendingShow?.cancel()
+        pendingShow = nil
         suppressUntil = show ? 0 : now + 1.5
         publish(force:true)
         send(Self.commandName,["target":"mail","action":show ? "show":"hide",
