@@ -161,7 +161,10 @@ final class Board: ObservableObject {
     var layout: () -> Void = {}
     var showEditor: () -> Void = {}
     var dismiss: () -> Void = {}
-    var popup: () -> Void = {}
+    @Published var mail: MailPresence?
+    var toggleMail: () -> Void = {}
+    var openingClawd: () -> Void = {}
+    private var notices: [String] = []
     var reposition: () -> Void = {}
     var drag: (NSEvent) -> Void = { _ in }
     private var messageTask: Task<Void, Never>?
@@ -186,7 +189,12 @@ final class Board: ObservableObject {
         }
     }
     var size: NSSize {
-        if mode == .compact { return NSSize(width: notice != nil ? 280 : (focus == nil ? 214 : 262), height: 38) }
+        if mode == .compact {
+            // Reserve one fixed slot for each participant, keeping the
+            // envelope stationary even during a completion announcement.
+            let width: CGFloat = 214 + (mail == nil ? 0 : 70) + (focus == nil ? 0 : 54)
+            return NSSize(width:width, height:notice == nil || mail?.expanded == true ? 38 : 60)
+        }
         let rowHeight: Int
         if tab == .sessions {
             rowHeight = state.sessions.reduce(0) { $0 + (($1.task?.count ?? 0) > 16 ? 78 : 60) }
@@ -211,6 +219,7 @@ final class Board: ObservableObject {
         setMode(.pinned)
     }
     func setMode(_ value: Mode) {
+        if mode == .compact && value != .compact { openingClawd() }
         mode = value
         layout()
     }
@@ -226,18 +235,27 @@ final class Board: ObservableObject {
         }
     }
     func announce(_ value: String) {
+        guard value != notice && !notices.contains(value) else { return }
+        if notice != nil {
+            if notices.count == 4 { notices.removeFirst() }
+            notices.append(value)
+            return
+        }
         notice = value
         layout()
-        noticeTask?.cancel()
-        noticeTask = Task {
-            try? await Task.sleep(for: .seconds(4))
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            notice = nil
-            layout()
+            self?.advanceNotice()
         }
     }
+    func advanceNotice() {
+        noticeTask?.cancel()
+        notice = nil
+        if notices.isEmpty { layout() } else { announce(notices.removeFirst()) }
+    }
     func apply(_ next: Snapshot) {
-        if let finished = next.sessions.first(where: { s in
+        for finished in next.sessions.filter({ s in
             (s.status == "DONE" || s.status == "ERROR") &&
             state.sessions.contains(where: { $0.id == s.id && $0.active })
         }) {

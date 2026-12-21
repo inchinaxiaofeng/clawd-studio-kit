@@ -16,6 +16,7 @@ final class HUD: NSPanel {
         case "1": board.select(.sessions)
         case "2": board.select(.todos)
         case "k": board.dismiss()
+        case "3": board.toggleMail()
         default:
             if let editor = firstResponder as? NSTextView {
                 switch event.charactersIgnoringModifiers {
@@ -45,6 +46,9 @@ final class PanelApp: NSObject, NSApplicationDelegate {
     let panel = HUD(contentRect:NSRect(x:0,y:0,width:214,height:38),styleMask:[.borderless,.nonactivatingPanel],
                     backing:.buffered,defer:false)
     let board = Board()
+    lazy var bridge = SharedIsland(self)
+    private let glass = NSGlassEffectView()
+    private var visibilityObserver: Any?
     let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
     private var anchor = NSPoint.zero
     private var dragging = false
@@ -88,7 +92,18 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         let root = FirstClick(rootView:BoardView(board:board))
         root.sizingOptions = []
         root.wantsLayer = true
-        panel.contentView = root
+        glass.style = .regular
+        glass.cornerRadius = 19
+        #if compiler(>=6.4)
+        if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
+        #endif
+        glass.contentView = root
+        panel.contentView = glass
+        board.toggleMail = { [weak self] in self?.bridge.toggleMail() }
+        board.openingClawd = { [weak self] in self?.bridge.yieldMailIfNeeded() }
+        visibilityObserver = NotificationCenter.default.addObserver(forName:NSWindow.didChangeOcclusionStateNotification,object:panel,queue:.main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.bridge.publish() }
+        }
         board.layout = { [weak self] in self?.layout() }
         #if !TEST
         board.showEditor = { [weak self] in self?.panel.makeKeyAndOrderFront(nil) }
@@ -108,6 +123,7 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         }
         layout()
         panel.orderFrontRegardless()
+        bridge.start()
         hoverTimer = Timer.scheduledTimer(withTimeInterval:0.09,repeats:true) { [weak self] _ in
             MainActor.assumeIsolated { self?.track(NSEvent.mouseLocation, now:ProcessInfo.processInfo.systemUptime) }
         }
@@ -132,6 +148,7 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         let limit = min(630, b.height)
         if limit != board.maxHeight { board.maxHeight = limit }
         let size = board.size
+        glass.cornerRadius = board.mode == .compact ? min(25,size.height / 2) : 26
         let x = max(b.minX,min(anchor.x - size.width/2,b.maxX - size.width))
         let y = max(b.minY,min(anchor.y,b.maxY) - size.height)
         let frame = NSRect(origin:NSPoint(x:x.rounded(),y:y.rounded()),size:size)
@@ -157,6 +174,7 @@ final class PanelApp: NSObject, NSApplicationDelegate {
             }
         }
         lastMode = board.mode
+        bridge.publish()
     }
     private func drag(_ event:NSEvent) {
         dragging = true
@@ -185,12 +203,21 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         }
         if !inside { blocked = false }
         guard !blocked, NSEvent.pressedMouseButtons == 0 else { return }
+        if board.mode == .compact && board.mail != nil &&
+            (point.x > panel.frame.maxX - 70 || board.mail?.expanded == true) {
+            changedAt = now
+            return
+        }
         if inside && board.mode == .compact && now - changedAt >= 0.18 {
             board.setMode(.peek)
         } else if !inside && board.mode == .peek && now - changedAt >= 0.55 &&
                     board.draft == nil && board.deleteTarget == nil && !board.saving {
             board.setMode(.compact)
         }
+    }
+    func applicationWillTerminate(_ notification:Notification) {
+        if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
+        bridge.stop()
     }
     func applicationDidChangeScreenParameters(_ notification:Notification) {
         if !NSScreen.screens.contains(where:{ $0.frame.contains(anchor) }) { anchor = defaultAnchor() }
@@ -218,7 +245,10 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         layout()
         panel.orderFrontRegardless()
     }
-    @objc func toggle() { if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() } }
+    @objc func toggle() {
+        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+        bridge.publish()
+    }
     @objc func add() { pin(); board.edit() }
     @objc func browser() { NSWorkspace.shared.open(Service.base) }
     @objc func quit() { NSApp.terminate(nil) }

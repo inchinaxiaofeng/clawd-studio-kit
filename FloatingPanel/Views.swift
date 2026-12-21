@@ -61,33 +61,79 @@ private struct ClockLabel: View {
     }
 }
 
+private func countText(_ value:Int) -> String { value > 99 ? "99+" : String(value) }
+
+private struct MailSlot: View {
+    @ObservedObject var board: Board
+    @LocalState private var over = false
+    var body: some View {
+        if let mail = board.mail {
+            Button { board.toggleMail() } label: {
+                HStack(spacing:5) {
+                    Image(systemName:mail.online ? (mail.unread > 0 ? "envelope.fill" : "envelope") : "wifi.slash")
+                        .foregroundStyle(mail.online ? Color.blue : .secondary)
+                    Text(mail.online ? countText(mail.unread) : "—").foregroundStyle(.primary)
+                }
+                .frame(minWidth:52,minHeight:26).padding(.horizontal,2)
+                .background(Color.blue.opacity(mail.expanded ? 0.23 : (over ? 0.15 : 0.06)),in:Capsule())
+                .contentShape(Capsule())
+            }.buttonStyle(.plain)
+            .font(.system(size:12,weight:.semibold,design:.rounded)).monospacedDigit()
+            .onHover { over = $0 }
+            .help(mail.expanded ? "收起 Agent Mail" : "打开 Agent Mail · ⌘3")
+            .accessibilityLabel("Agent Mail，未读 \(mail.unread)")
+        }
+    }
+}
+
 private struct Island: View {
     @ObservedObject var board: Board
     var body: some View {
-        HStack(spacing:11) {
-            Mark()
-            if let text = board.notice {
-                Text(text).lineLimit(1).truncationMode(.middle)
-            } else if board.online == false {
-                Label("重连中",systemImage:"wifi.slash").foregroundStyle(.orange)
-            } else {
-                Label("\(board.state.running)",systemImage:"waveform").foregroundStyle(Color.mint)
-                Label("\(board.state.unread)",systemImage:"tray.fill").foregroundStyle(board.state.unread > 0 ? gold : .white.opacity(0.7))
-                Rectangle().fill(.white.opacity(0.24)).frame(width:1,height:13)
-                Label("\(board.state.remaining)",systemImage:"checklist").foregroundStyle(.white)
-                if let f = board.focus { ClockLabel(focus:f).foregroundStyle(.orange) }
+        VStack(spacing:0) {
+            HStack(spacing:0) {
+                HStack(spacing:12) {
+                    Mark()
+                    if board.online == false {
+                        Label("重连中",systemImage:"wifi.slash").foregroundStyle(.orange)
+                    } else {
+                        Label(countText(board.state.running),systemImage:"waveform")
+                            .foregroundStyle(.primary).labelStyle(IslandLabel(tint:.teal))
+                        Label(countText(board.state.unread),systemImage:"tray.fill")
+                            .labelStyle(IslandLabel(tint:board.state.unread > 0 ? .orange : .secondary))
+                        Label(countText(board.state.remaining),systemImage:"checklist")
+                            .labelStyle(IslandLabel(tint:.primary))
+                    }
+                    if let f = board.focus { ClockLabel(focus:f).foregroundStyle(.orange) }
+                }
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .padding(.horizontal,12).frame(maxWidth:.infinity,maxHeight:.infinity)
+                .overlay(Handle(board:board) { board.setMode(.pinned) })
+                .help("Clawd Studio · 运行、未读、待办 · 单击固定")
+                .accessibilityElement(children:.ignore)
+                .accessibilityLabel("运行 \(board.state.running)，未读 \(board.state.unread)，待办 \(board.state.remaining)")
+                .accessibilityAction { board.setMode(.pinned) }
+                if board.mail != nil {
+                    Divider().frame(height:16)
+                    MailSlot(board:board).frame(width:63).padding(.trailing,6)
+                }
+            }.frame(height:38)
+            if let text = board.notice, board.mail?.expanded != true {
+                Text(text).font(.system(size:11,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                    .padding(.horizontal,14).padding(.bottom,8)
             }
         }
         .font(.system(size:12,weight:.semibold,design:.rounded)).monospacedDigit()
-        .labelStyle(CompactLabel()).foregroundStyle(.white).padding(.horizontal,14)
-        .frame(maxWidth:.infinity,maxHeight:.infinity)
-        .background(Color(white:0.046),in:Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.15)))
-        .overlay(Handle(board:board) { board.setMode(.pinned) })
-        .help("悬停预览 · 点击固定 · 拖动移位")
-        .accessibilityElement(children:.ignore)
-        .accessibilityLabel("运行 \(board.state.running)，未读 \(board.state.unread)，待办 \(board.state.remaining)")
-        .accessibilityAction { board.setMode(.pinned) }
+        .foregroundStyle(.primary)
+    }
+}
+
+private struct IslandLabel: LabelStyle {
+    let tint:Color
+    func makeBody(configuration:Configuration) -> some View {
+        HStack(spacing:4) {
+            configuration.icon.foregroundStyle(tint)
+            configuration.title.contentTransition(.numericText())
+        }
     }
 }
 
@@ -121,7 +167,7 @@ private struct Heading: View {
                 .font(.system(size:12,weight:board.tab == tab ? .semibold : .regular))
                 .foregroundStyle(board.tab == tab ? Color.primary : Color.secondary)
                 .frame(width:63,height:25)
-                .background(board.tab == tab ? Color(nsColor:.controlBackgroundColor) : .clear,
+                .background(board.tab == tab ? Color(nsColor:.controlBackgroundColor).opacity(0.62) : .clear,
                             in:RoundedRectangle(cornerRadius:8))
                 .contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -153,7 +199,7 @@ private struct Tile: ViewModifier {
     func body(content: Content) -> some View {
         content.padding(.horizontal,11).padding(.vertical,9)
             .frame(maxWidth:.infinity,alignment:.leading)
-            .background(Color(nsColor:.controlBackgroundColor).opacity(scheme == .dark ? 0.72 : 0.88),in:RoundedRectangle(cornerRadius:13))
+            .background(Color(nsColor:.controlBackgroundColor).opacity(scheme == .dark ? 0.33 : 0.44),in:RoundedRectangle(cornerRadius:13))
             .overlay(RoundedRectangle(cornerRadius:13).strokeBorder(accent ?? (over ? coral.opacity(0.6) : .primary.opacity(0.09))))
             .contentShape(Rectangle()).onHover { over = $0 }
     }
@@ -342,7 +388,6 @@ private struct ProgressLine: View {
 
 struct BoardView: View {
     @ObservedObject var board: Board
-    @Environment(\.colorScheme) private var scheme
     var body: some View {
         Group {
             if board.mode == .compact { Island(board:board) }
@@ -388,22 +433,14 @@ struct BoardView: View {
                 }.buttonStyle(.plain).help("添加任务  ⌘N").disabled(board.draft != nil || board.deleteTarget != nil || board.online == false || board.saving)
                 Spacer()
                 if board.saving { ProgressView().controlSize(.small) }
+                MailSlot(board:board)
                 Button("打开日报") { board.openReport() }.buttonStyle(.plain)
                     .font(.system(size:12)).foregroundStyle(.secondary)
                 Glyph(icon:"arrow.up.left.and.arrow.down.right",tip:"移回屏幕顶部") { board.reposition() }
             }
         }
         .padding(.horizontal,14).padding(.top,11).padding(.bottom,13)
-        .background {
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                Color(nsColor:.windowBackgroundColor).opacity(0.76)
-                LinearGradient(colors:[gold.opacity(scheme == .dark ? 0.11 : 0.17),.clear,coral.opacity(0.07)],
-                               startPoint:.topTrailing,endPoint:.bottomLeading)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius:22,style:.continuous))
-        .overlay(RoundedRectangle(cornerRadius:22,style:.continuous).strokeBorder(.primary.opacity(0.12)))
+
     }
 
     @ViewBuilder private var content: some View {
