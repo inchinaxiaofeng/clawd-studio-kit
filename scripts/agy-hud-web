@@ -68,23 +68,90 @@ def mark_session_read(cid: str) -> None:
         pass
 
 
-def clear_finished_sessions() -> None:
+def clear_finished_sessions() -> int:
     if not STATE_FILE.exists():
-        return
+        return 0
+    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        sessions = data["sessions"]
+        kept = {k: v for k, v in sessions.items() if v.get("status") != "DONE"}
+        count = len(sessions) - len(kept)
+        if count:
+            data.update(updatedAt=time.time(), sessions=kept)
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        return count
+
+
+REPORT_LOCK = threading.Lock()
+REPORT_STATE = {"busy": False}
+
+
+def report_status():
+    with REPORT_LOCK:
+        return REPORT_STATE.copy()
+
+
+def run_report(cmd, action, html, before):
     try:
-        with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-            try:
-                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
-                kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
-                tmp = STATE_FILE.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2), encoding="utf-8")
-                os.replace(tmp, STATE_FILE)
-            finally:
-                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        job = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, timeout=1650)
+        updated = html.is_file() and html.stat().st_size and html.stat().st_mtime_ns != before
+        if job.returncode:
+            if action == "polish":
+                return False, "AGY 未能润色，请检查 Gemini 登录状态、连接及工具权限。"
+            return False, "总结失败，请检查 Codex 登录状态和模型配置。"
+        if action == "polish":
+            return True, ("AGY 已更新今日日报。" if updated else "已派发给 AGY，完成后将打开日报。")
+        if not updated:
+            return False, "未生成新的 HTML 日报，请检查当天是否有可总结的会话。"
+        return True, "今日日报已生成，可点「可视化日报」再次查看。"
+    except subprocess.TimeoutExpired:
+        return False, "日报任务超时，请检查客户端状态。"
+    except OSError:
+        return False, "日报命令或文件不可用，请检查安装和访问权限。"
+
+
+def finish_report(cmd, action, html, before):
+    try:
+        ok, message = run_report(cmd, action, html, before)
     except Exception:
-        pass
+        ok, message = False, "日报任务异常退出，请检查本机服务。"
+    with REPORT_LOCK:
+        REPORT_STATE.update(busy=False, ok=ok, message=message)
+
+
+def report_action(action: str):
+    day = db.today_str()
+    html = db.DAILY_DIR / f"{day}.html"
+    exists = html.is_file() and html.stat().st_size > 0
+    if action == "open-html":
+        if not exists:
+            return 409, "今天还没有可视化日报，请先点「Codex 总结今日」。"
+        opener = "open" if sys.platform == "darwin" else "xdg-open"
+        if subprocess.run([opener, str(html)], timeout=15, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL).returncode:
+            return 502, "打开失败，请检查默认浏览器。"
+        return 200, "已请求打开今天的可视化日报。"
+    if action == "polish" and not exists:
+        return 409, "润色需要今天的 HTML 日报，请先点「Codex 总结今日」。"
+    script = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+    if not script.is_file() or not os.access(script, os.X_OK):
+        return 503, "未找到可执行的日报脚本，请检查 Clawd Studio 安装。"
+    with REPORT_LOCK:
+        if REPORT_STATE["busy"]:
+            return 409, "已有日报任务在运行，请稍后再试。"
+        before = html.stat().st_mtime_ns if exists else None
+        cmd = [str(script), "--date", day, "--no-notify", "--open"]
+        if action == "polish":
+            cmd.append("--polish-only")
+        pending = "正在请求 AGY 润色和检索…" if action == "polish" else "Codex 正在生成日报，请稍候…"
+        thread = threading.Thread(target=finish_report, args=(cmd, action, html, before), daemon=True)
+        thread.start()
+        REPORT_STATE.update(busy=True, ok=True, message=pending)
+        return 202, pending
 
 
 def focus_workspace_mac_or_linux(workspace: str) -> None:
@@ -179,6 +246,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .btn-ghost { background: transparent; color: #7c7368; }
     .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding-top: 8px; border-top: 1px solid #eae3d7; }
     .pomo-bar { background: #fff1eb; border: 1px solid #f5c8b5; border-radius: 10px; padding: 7px 10px; display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #c25937; font-weight: 700; }
+    .actions .btn:disabled { opacity: .55; cursor: wait; }
+    #action-status { font-size: 12px; line-height: 1.5; text-align: center; color: #706655; }
+    #action-status:empty { display: none; }
+    #action-status.error { color: #a13b24; }
     .muted { text-align: center; font-size: 12px; color: #8a8175; padding: 14px 0; }
   </style>
 </head>
@@ -236,11 +307,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="todo-list" style="display:flex;flex-direction:column;gap:7px"></div>
       </div>
 
+      <div id="action-status" role="status" aria-live="polite"></div>
       <div class="actions">
-        <button class="btn btn-soft" onclick="api('/api/open-html')">🌐 可视化日报</button>
-        <button class="btn btn-soft" onclick="api('/api/polish')">🎨 AGY 润色+检索</button>
-        <button class="btn btn-ghost" onclick="api('/api/recap')">✨ Codex 总结今日</button>
-        <button class="btn btn-ghost" onclick="clearDone()">🧹 清理已完成</button>
+        <button class="btn btn-soft" onclick="report('open-html')">🌐 可视化日报</button>
+        <button class="btn btn-soft" onclick="report('polish')">🎨 AGY 润色+检索</button>
+        <button class="btn btn-ghost" onclick="report('recap')">✨ Codex 总结今日</button>
+        <button class="btn btn-ghost" id="clear-done" onclick="clearDone()">🧹 清理已完成</button>
       </div>
     </div>
   </div>
@@ -251,6 +323,7 @@ let pomoEnd = 0, pomoTaskId = null, pomoTitle = '';
 
 function setTab(t) {
   tab = t;
+  document.getElementById('clear-done').textContent = t === 'sessions' ? '🧹 清理已完成会话' : '🧹 清理已完成待办';
   document.getElementById('t-sess').className = 'tab' + (t === 'sessions' ? ' active' : '');
   document.getElementById('t-todo').className = 'tab' + (t === 'todos' ? ' active' : '');
   document.getElementById('view-sessions').style.display = t === 'sessions' ? 'flex' : 'none';
@@ -294,9 +367,70 @@ async function addTodo(e) {
   await api('/api/todo/add', { title, prio, is_daily });
 }
 
-async function clearDone() {
-  await api(tab === 'sessions' ? '/api/sessions/clear' : '/api/todo/clear');
+let actionBusy = false;
+function feedback(text, error = false) {
+  const el = document.getElementById('action-status');
+  el.textContent = text;
+  el.classList.toggle('error', error);
 }
+
+async function followReport() {
+  for (;;) {
+    const response = await fetch('/api/report-status', {cache:'no-store'});
+    if (!response.ok) throw new Error('status unavailable');
+    const job = await response.json();
+    if (!job.message) throw new Error('job lost');
+    feedback(job.message, !job.ok);
+    if (!job.busy) return;
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
+async function runAction(path, pending) {
+  if (actionBusy) return;
+  actionBusy = true;
+  const buttons = document.querySelectorAll('.actions button');
+  buttons.forEach(el => el.disabled = true);
+  feedback(pending);
+  try {
+    const post = name => fetch('/api/' + name, {method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}'});
+    if (!path) {
+      await followReport();
+      return;
+    }
+    let res = await post(path);
+    if (path === 'open-html' && res.status === 409 && confirm('今天还没有日报。将今天的会话片段和待办交给 Codex 生成并打开？')) {
+      feedback('Codex 正在生成日报，请稍候…');
+      res = await post('recap');
+    }
+    const result = await res.json();
+    feedback(result.message || '服务未确认结果，请刷新后重试。', !res.ok || !result.ok);
+    if (res.status === 202) await followReport();
+    await refresh();
+  } catch (e) {
+    feedback('与本机面板失去连接，操作结果未确认。', true);
+  } finally {
+    actionBusy = false;
+    buttons.forEach(el => el.disabled = false);
+  }
+}
+
+function report(action) {
+  if (action === 'recap' && !confirm('将今天的会话片段和待办交给 Codex 总结，并更新今日日报？')) return;
+  if (action === 'polish' && !confirm('让 AGY 读取今天的日报、联网检索相关资料并更新网页？')) return;
+  return runAction(action, {'open-html':'正在打开日报…', recap:'Codex 正在生成日报，请稍候…', polish:'正在请求 AGY 润色和检索…'}[action]);
+}
+
+function clearDone() {
+  const sessions = tab === 'sessions';
+  const tip = sessions ? '从面板移除所有已完成会话？原始对话会保留。' : '归档今天已完成的普通待办？每日固定任务会保留。';
+  if (confirm(tip)) return runAction(sessions ? 'sessions/clear' : 'todo/clear', '正在清理…');
+}
+
+setTab(tab);
+fetch('/api/report-status', {cache:'no-store'}).then(r => r.json()).then(job => {
+  if (job.busy && !actionBusy) runAction(null, job.message);
+}).catch(() => {});
 
 function render() {
   const now = Date.now() / 1000;
@@ -424,6 +558,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
+        if path == "/api/report-status":
+            self._send_json(report_status())
+            return
         if path == "/api/state":
             now_dt = datetime.now()
             todos = db.list_today_tasks()
@@ -437,7 +574,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         body = self._read_json()
-        recap_bin = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+        if path in ("/api/todo/clear", "/api/sessions/clear", "/api/open-html", "/api/recap", "/api/polish"):
+            origin = self.headers.get("Origin")
+            if origin and origin not in {f"http://{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}:
+                self._send_json({"ok": False, "message": "请从本机面板操作。"}, 403)
+                return
+            try:
+                if path == "/api/todo/clear":
+                    code, message = 200, f"已归档 {db.clear_completed_today()} 项普通待办，每日固定任务已保留。"
+                elif path == "/api/sessions/clear":
+                    code, message = 200, f"已移除 {clear_finished_sessions()} 条已完成会话，原始对话已保留。"
+                else:
+                    code, message = report_action(path.rsplit("/", 1)[-1])
+            except subprocess.TimeoutExpired:
+                code, message = 504, "操作超时，请检查日报目录及客户端状态。"
+            except Exception:
+                code, message = 500, "操作失败，请检查本机文件、命令和访问权限。"
+            self._send_json({"ok": code < 300, "message": message}, code)
+            return
 
         if path == "/api/todo/add":
             title, prio, due = db.parse_quick_input(body.get("title", ""), default_prio=body.get("prio", "P1"))
@@ -450,23 +604,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/todo/pomo":
             db.increment_pomo(int(body.get("id", 0)))
             db.send_desktop_notify("🍅 25 分钟专注完成！", "休息 5 分钟吧！")
-        elif path == "/api/todo/clear":
-            db.clear_completed_today()
-        elif path == "/api/sessions/clear":
-            clear_finished_sessions()
         elif path == "/api/session/focus":
             mark_session_read(body.get("id", ""))
             focus_workspace_mac_or_linux(body.get("workspace", ""))
-        elif path == "/api/open-html":
-            hp = db.DAILY_DIR / f"{db.today_str()}.html"
-            if hp.exists():
-                db.open_path(hp, prefer_editor=False)
-            elif recap_bin.exists():
-                subprocess.Popen([str(recap_bin), "--open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif path == "/api/recap" and recap_bin.exists():
-            subprocess.Popen([str(recap_bin), "--open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        elif path == "/api/polish" and recap_bin.exists():
-            subprocess.Popen([str(recap_bin), "--polish-only", "--open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            self._send_json({"ok": False, "message": "未知操作。"}, 404)
+            return
 
         self._send_json({"ok": True})
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """SQLite task & AI-session index store + protected Markdown daily report exporter."""
 
+from contextlib import closing, contextmanager
 import os
 import re
 import sqlite3
@@ -110,14 +111,21 @@ def get_conn() -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def transaction():
+    # sqlite3's built-in context manager commits or rolls back but never closes.
+    with closing(get_conn()) as conn, conn:
+        yield conn
+
+
 def get_meta(key: str, default: str = "") -> str:
-    with get_conn() as conn:
+    with transaction() as conn:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
 
 def set_meta(key: str, value: str) -> None:
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -129,7 +137,7 @@ def set_meta(key: str, value: str) -> None:
 def rollover_and_reset_daily() -> None:
     """Carry over unfinished tasks & reset daily recurring tasks each morning."""
     today = today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         # 1. Rollover normal unfinished tasks to today
         conn.execute(
             "UPDATE tasks SET task_date = ? WHERE status = 'todo' AND task_date < ?",
@@ -176,7 +184,7 @@ def parse_quick_input(raw: str, default_prio: str = "P1") -> tuple:
 def add_task(title: str, priority: str = "P1", due_time: str = "", is_daily: bool = False) -> int:
     priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
     today = today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         cur = conn.execute(
             """
             INSERT INTO tasks (title, priority, status, task_date, due_time, is_daily, created_at)
@@ -193,7 +201,7 @@ def add_task(title: str, priority: str = "P1", due_time: str = "", is_daily: boo
 def list_today_tasks() -> list:
     rollover_and_reset_daily()
     today = today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         rows = conn.execute(
             """
             SELECT * FROM tasks
@@ -218,7 +226,7 @@ def list_today_tasks() -> list:
 
 def has_planned_today() -> bool:
     today = today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS c FROM tasks WHERE substr(created_at, 1, 10) = ?",
             (today,),
@@ -227,7 +235,7 @@ def has_planned_today() -> bool:
 
 
 def toggle_task(task_id: int) -> dict:
-    with get_conn() as conn:
+    with transaction() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not row:
             return {}
@@ -244,7 +252,7 @@ def toggle_task(task_id: int) -> dict:
 
 
 def delete_task(task_id: int) -> None:
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         conn.commit()
     export_daily_markdown()
@@ -252,7 +260,7 @@ def delete_task(task_id: int) -> None:
 
 def update_task(task_id: int, title: str, priority: str, due_time: str, is_daily: bool) -> None:
     priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute(
             """
             UPDATE tasks
@@ -267,13 +275,13 @@ def update_task(task_id: int, title: str, priority: str, due_time: str, is_daily
 
 def snooze_task(task_id: int, minutes: int = 15) -> None:
     until = (datetime.now() + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute("UPDATE tasks SET snooze_until = ? WHERE id = ?", (until, task_id))
         conn.commit()
 
 
 def increment_pomo(task_id: int) -> None:
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute("UPDATE tasks SET pomo_count = pomo_count + 1 WHERE id = ?", (task_id,))
         conn.commit()
     export_daily_markdown()
@@ -281,7 +289,7 @@ def increment_pomo(task_id: int) -> None:
 
 def clear_completed_today() -> int:
     today = today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         # Don't archive recurring daily tasks — keep them so they reset tomorrow
         cur = conn.execute(
             """
@@ -296,7 +304,7 @@ def clear_completed_today() -> int:
 
 
 def mark_nagged(task_id: int) -> None:
-    with get_conn() as conn:
+    with transaction() as conn:
         conn.execute("UPDATE tasks SET last_nagged_at = ? WHERE id = ?", (now_iso(), task_id))
         conn.commit()
 
@@ -316,7 +324,7 @@ def record_ai_session(
         return
     day = today_str()
     ts_str = now_iso()
-    with get_conn() as conn:
+    with transaction() as conn:
         row = conn.execute(
             "SELECT * FROM ai_sessions WHERE session_id = ? AND work_date = ?",
             (session_id, day),
@@ -364,7 +372,7 @@ def record_ai_session(
 
 def list_ai_sessions(target_date: str = "") -> list:
     day = target_date or today_str()
-    with get_conn() as conn:
+    with transaction() as conn:
         rows = conn.execute(
             "SELECT * FROM ai_sessions WHERE work_date = ? ORDER BY first_ts ASC",
             (day,),
@@ -522,7 +530,7 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
     existing_ai = _extract_block(existing_text, AI_START, AI_END)
     existing_notes = _extract_block(existing_text, NOTES_START, NOTES_END)
 
-    with get_conn() as conn:
+    with transaction() as conn:
         rows = conn.execute(
             """
             SELECT * FROM tasks
