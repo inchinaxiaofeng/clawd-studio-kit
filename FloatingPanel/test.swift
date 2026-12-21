@@ -101,7 +101,7 @@ extension PanelApp {
             verify(!board.state.todos.contains(where:{$0.id == t.id}),"delete")
             fold()
             var next = board.state
-            next.sessions[0] = Session(id:"0",status:"DONE",source:"codex",workspace:"Clawd Studio")
+            next.sessions[0] = Session(id:next.sessions[0].id,status:"DONE",source:"codex",workspace:"Clawd Studio")
             board.apply(next)
             verify(board.notice != nil && panel.frame.height == 60 && panel.frame.width == 284,"completion retains slots")
             bridge.receive(["expanded":false,"unread":4,"online":true],at:5)
@@ -118,6 +118,28 @@ extension PanelApp {
             verify(board.mode == .compact && board.draft?.title == "temporary draft","mail activation yields and retains draft")
             bridge.expire(at:ProcessInfo.processInfo.systemUptime+12)
             verify(board.mail == nil && panel.frame.width == 214,"recover single island")
+            board.cancel()
+            board.select(.sessions)
+            let running = board.state.sessions[0], agy = board.state.sessions[1], done = board.state.sessions[2]
+            verify(running.project == done.project && running.link != done.link,"same project, distinct links")
+            verify(running.link?.absoluteString == "codex://threads/00000000-0000-0000-0000-000000000001","Codex thread URL")
+            verify(agy.link?.absoluteString == "googlegemini://conversation/00000000-0000-0000-0000-000000000002","Gemini conversation URL")
+            verify(Session(id:"codex:../other?x",status:"IDLE",source:"codex").link == nil,"reject malformed ID")
+            await board.jump(done)
+            verify(board.mode == .expanded && board.state.unread == 1,"failed open keeps unread")
+            var opened: URL?
+            board.openConversation = { url in opened = url; return true }
+            await board.jump(done)
+            verify(opened == done.link && board.mode == .compact && board.state.unread == 0,"open selected thread then fold and mark read")
+            board.select(.sessions)
+            await capture("jump")
+            opened = nil
+            let secondRow = NSPoint(x:115, y:panel.frame.height-138)
+            mouse(.leftMouseDown,at:secondRow)
+            mouse(.leftMouseUp,at:secondRow)
+            await pause()
+            verify(opened == agy.link && board.mode == .compact,"click Gemini card by conversation ID")
+            verify(agy.resumeCommand?.hasSuffix(" --conversation 00000000-0000-0000-0000-000000000002") == true,"CLI recovery uses the same ID")
             bridge.stop()
             verify(bridge.events.last?.1["visible"] as? Bool == false,"release on quit")
             exit(0)

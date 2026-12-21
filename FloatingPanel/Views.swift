@@ -223,6 +223,7 @@ private struct SessionTile: View {
                         Spacer(minLength:2)
                         if session.unread == true { Circle().fill(coral).frame(width:6,height:6) }
                         Text(session.label).foregroundStyle(tint).fontWeight(.medium)
+                        Image(systemName:"arrow.up.right").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
                     }.font(.system(size:11))
                     HStack(alignment:.bottom,spacing:6) {
                         Text(session.task.flatMap { $0.isEmpty ? nil : $0 } ?? "等待新任务")
@@ -238,8 +239,25 @@ private struct SessionTile: View {
                 }
             }.modifier(Tile(accent:session.unread == true ? coral.opacity(0.65) : nil))
         }.buttonStyle(.plain)
+         .help("打开此会话 · 右键查看更多操作")
          .contextMenu {
-             Button("切换到项目") { Task { await board.jump(session) } }
+             Button("打开此会话") { Task { await board.jump(session) } }
+             if let link = session.link {
+                 Button("复制会话链接") {
+                     NSPasteboard.general.clearContents()
+                     NSPasteboard.general.setString(link.absoluteString,forType:.string)
+                 }
+             }
+             if let command = session.resumeCommand {
+                 Button("复制恢复命令") {
+                     NSPasteboard.general.clearContents()
+                     NSPasteboard.general.setString(command,forType:.string)
+                 }
+             }
+             if let workspace = session.workspace, !workspace.isEmpty, workspace != "-" {
+                 Button("切换到项目窗口") { Task { await board.focusProject(session) } }
+             }
+             Divider()
              Button("复制任务") {
                  NSPasteboard.general.clearContents()
                  NSPasteboard.general.setString(session.task ?? "",forType:.string)

@@ -22,7 +22,30 @@ struct Session: Codable, Identifiable, Equatable {
         }
     }
     var project: String { (workspace as NSString?)?.lastPathComponent ?? "" }
-    var client: String { source == "codex" ? "Codex" : "Antigravity" }
+    var isCodex: Bool { source == "codex" || (source == nil && id.hasPrefix("codex:")) }
+    var client: String { isCodex ? "Codex" : "Antigravity" }
+
+    // Only the local tracker prefix is stripped. Never use a URL supplied by
+    // the event itself, or substitute a potentially ambiguous project name.
+    var conversationID: String? {
+        let raw = isCodex && id.hasPrefix("codex:") ? String(id.dropFirst(6)) : id
+        guard let uuid = UUID(uuidString:raw), uuid.uuidString.lowercased() == raw.lowercased()
+        else { return nil }
+        return uuid.uuidString.lowercased()
+    }
+    var link: URL? {
+        guard let uuid = conversationID else { return nil }
+        if isCodex { return URL(string:"codex://threads/" + uuid) }
+        guard source == "antigravity" || source == nil else { return nil }
+        return URL(string:"googlegemini://conversation/" + uuid)
+    }
+    var resumeCommand: String? {
+        guard let uuid = conversationID, link != nil else { return nil }
+        if isCodex { return "codex resume " + uuid }
+        let bundled = "/Applications/Gemini.app/Contents/Helpers/agy"
+        let agy = FileManager.default.isExecutableFile(atPath:bundled) ? bundled : "agy"
+        return agy + " --conversation " + uuid
+    }
 }
 
 struct Todo: Codable, Identifiable, Equatable {
@@ -158,6 +181,21 @@ final class Board: ObservableObject {
     @Published var message: String?
     @Published var notice: String?
     @Published var maxHeight: CGFloat = 610
+    #if TEST
+    var openConversation: (URL) -> Bool = { _ in false }
+    #else
+    var openConversation: (URL) -> Bool = { url in
+        let desktop = NSWorkspace.shared
+        guard let handler = desktop.urlForApplication(toOpen:url),
+              let bundleID = Bundle(url:handler)?.bundleIdentifier else { return false }
+        switch (url.scheme, bundleID) {
+        case ("codex","com.openai.codex"), ("googlegemini","com.google.GeminiMacOS"):
+            return desktop.open(url)
+        default:
+            return false
+        }
+    }
+    #endif
     var layout: () -> Void = {}
     var showEditor: () -> Void = {}
     var dismiss: () -> Void = {}
@@ -325,6 +363,24 @@ final class Board: ObservableObject {
         }
     }
     func jump(_ s: Session) async {
+        guard !saving else { return }
+        guard let url = s.link else { hint("缺少可用的会话 ID，请右键切换项目窗口"); return }
+        guard openConversation(url) else {
+            hint("未能打开会话，请右键复制恢复命令")
+            return
+        }
+        messageTask?.cancel()
+        message = nil
+        dismiss()
+        // An empty workspace marks just this card read without invoking the
+        // server's title-based AppleScript, which could steal focus back.
+        if s.unread == true {
+            await mutate { [self] in
+                try await service.post("session/focus", ["id":s.id, "workspace":""])
+            }
+        }
+    }
+    func focusProject(_ s: Session) async {
         await mutate { [self] in
             try await service.post("session/focus", ["id":s.id, "workspace":s.workspace ?? ""])
         }

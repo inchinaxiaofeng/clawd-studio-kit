@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -18,6 +19,10 @@ with tempfile.TemporaryDirectory() as tmp:
     scripts.mkdir(parents=True)
     shutil.copy("../scripts/clawd_daily_db.py", scripts)
     hud = runpy.run_path("../scripts/agy-hud-web")
+    # No test may raise a real desktop window via the legacy endpoint.
+    def forbid_project_focus(workspace):
+        assert not workspace, "direct jumps must not use title matching"
+    hud["Handler"].do_POST.__globals__["focus_workspace_mac_or_linux"] = forbid_project_focus
     db = hud["db"]
     assert db.DB_PATH.is_relative_to(root) and hud["STATE_FILE"].is_relative_to(root)
     db.send_desktop_notify = lambda *_args, **_kw: None
@@ -26,12 +31,12 @@ with tempfile.TemporaryDirectory() as tmp:
                           "18:00" if index == 0 else "", index == 3)
     db.toggle_task(tid)
     sessions = [
-        dict(id=str(i), source=source, task=task, status=status, workspace=ws,
+        dict(id=("codex:" if source=="codex" else "") + str(uuid.UUID(int=i+1)), source=source, task=task, status=status, workspace=ws,
              updatedAt=time.time(), statusSince=time.time()-82, unread=status=="DONE")
         for i, (source, task, status, ws) in enumerate([
             ("codex","检查桌面面板的折叠与展开交互","RUNNING","Clawd Studio"),
             ("antigravity","同步今日的设计稿与进度","BG_WAIT","Design"),
-            ("codex","补充使用说明和示例","DONE","Notes")])
+            ("codex","补充使用说明和示例","DONE","Clawd Studio")])
     ]
     hud["STATE_FILE"].parent.mkdir(exist_ok=True)
     hud["STATE_FILE"].write_text(json.dumps({"sessions":{s["id"]: s for s in sessions}}))
