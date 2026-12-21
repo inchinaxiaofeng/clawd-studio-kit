@@ -52,26 +52,15 @@ final class PanelApp: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
     private var anchor = NSPoint.zero
     private var dragging = false
-    private var blocked = false
-    private var lastInside: Bool?
-    private var changedAt = ProcessInfo.processInfo.systemUptime
-    private var hoverTimer: Timer?
     private var lastMode: Mode = .compact
-    private var allowHover = !UserDefaults.standard.bool(forKey:"clickOnly")
-    private let hoverItem = NSMenuItem(title:"悬停自动展开",action:#selector(changeHover),keyEquivalent:"")
     private var screen: NSScreen {
         NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.screens[0]
     }
     func applicationDidFinishLaunching(_ notification:Notification) {
         let menu = NSMenu()
-        for (title, action) in [("显示 / 隐藏",#selector(toggle)),("固定展开",#selector(pin)),("收成灵动岛",#selector(fold)),
+        for (title, action) in [("显示 / 隐藏",#selector(toggle)),("展开面板",#selector(expand)),("收成灵动岛",#selector(fold)),
                                 ("移回屏幕顶部",#selector(reset)),("添加任务…",#selector(add)),
                                 ("打开网页版",#selector(browser)),("退出 Clawd Float",#selector(quit))] {
-            if action == #selector(reset) {
-                hoverItem.target = self
-                hoverItem.state = allowHover ? .on : .off
-                menu.addItem(hoverItem)
-            }
             if action == #selector(add) || action == #selector(quit) { menu.addItem(.separator()) }
             menu.addItem(withTitle:title,action:action,keyEquivalent:"").target = self
         }
@@ -124,9 +113,6 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         layout()
         panel.orderFrontRegardless()
         bridge.start()
-        hoverTimer = Timer.scheduledTimer(withTimeInterval:0.09,repeats:true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.track(NSEvent.mouseLocation, now:ProcessInfo.processInfo.systemUptime) }
-        }
         Task {
             while !Task.isCancelled {
                 await board.tick()
@@ -191,29 +177,7 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         if f.minY < b.minY + 20 { y = b.minY + 38 }
         anchor = NSPoint(x:min(b.maxX,max(x,b.minX)),y:min(b.maxY,max(y,b.minY)))
         UserDefaults.standard.set(NSStringFromPoint(anchor),forKey:"islandAnchor")
-        if board.mode != .compact { board.setMode(.pinned) }
         layout()
-    }
-    func track(_ point:NSPoint, now:TimeInterval) {
-        guard panel.isVisible, !dragging, allowHover else { return }
-        let inside = panel.frame.insetBy(dx:-2,dy:-2).contains(point)
-        if lastInside != inside {
-            lastInside = inside
-            changedAt = now
-        }
-        if !inside { blocked = false }
-        guard !blocked, NSEvent.pressedMouseButtons == 0 else { return }
-        if board.mode == .compact && board.mail != nil &&
-            (point.x > panel.frame.maxX - 70 || board.mail?.expanded == true) {
-            changedAt = now
-            return
-        }
-        if inside && board.mode == .compact && now - changedAt >= 0.18 {
-            board.setMode(.peek)
-        } else if !inside && board.mode == .peek && now - changedAt >= 0.55 &&
-                    board.draft == nil && board.deleteTarget == nil && !board.saving {
-            board.setMode(.compact)
-        }
     }
     func applicationWillTerminate(_ notification:Notification) {
         if let visibilityObserver { NotificationCenter.default.removeObserver(visibilityObserver) }
@@ -224,21 +188,14 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         layout()
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool) -> Bool {
-        pin()
+        expand()
         return true
     }
-    @objc func changeHover() {
-        allowHover.toggle()
-        hoverItem.state = allowHover ? .on : .off
-        UserDefaults.standard.set(!allowHover,forKey:"clickOnly")
-        if !allowHover && board.mode == .peek { pin() }
-    }
     @objc func fold() {
-        blocked = true
         board.setMode(.compact)
         panel.resignKey()
     }
-    @objc func pin() { board.setMode(.pinned); panel.orderFrontRegardless() }
+    @objc func expand() { board.setMode(.expanded); panel.orderFrontRegardless() }
     @objc func reset() {
         anchor = defaultAnchor()
         UserDefaults.standard.removeObject(forKey:"islandAnchor")
@@ -249,7 +206,7 @@ final class PanelApp: NSObject, NSApplicationDelegate {
         if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
         bridge.publish()
     }
-    @objc func add() { pin(); board.edit() }
+    @objc func add() { expand(); board.edit() }
     @objc func browser() { NSWorkspace.shared.open(Service.base) }
     @objc func quit() { NSApp.terminate(nil) }
 }

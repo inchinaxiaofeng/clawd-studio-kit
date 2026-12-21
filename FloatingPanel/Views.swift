@@ -107,11 +107,11 @@ private struct Island: View {
                 }
                 .lineLimit(1).minimumScaleFactor(0.85)
                 .padding(.horizontal,12).frame(maxWidth:.infinity,maxHeight:.infinity)
-                .overlay(Handle(board:board) { board.setMode(.pinned) })
-                .help("Clawd Studio · 运行、未读、待办 · 单击固定")
+                .overlay(Handle(board:board) { board.setMode(.expanded) })
+                .help("Clawd Studio · 运行、未读、待办 · 单击展开")
                 .accessibilityElement(children:.ignore)
                 .accessibilityLabel("运行 \(board.state.running)，未读 \(board.state.unread)，待办 \(board.state.remaining)")
-                .accessibilityAction { board.setMode(.pinned) }
+                .accessibilityAction { board.setMode(.expanded) }
                 if board.mail != nil {
                     Divider().frame(height:16)
                     MailSlot(board:board).frame(width:63).padding(.trailing,6)
@@ -178,15 +178,11 @@ private struct Heading: View {
                 Mark()
                 Text("CLAWD STUDIO").font(.system(size:11,weight:.heavy,design:.rounded)).tracking(0.8)
                 Spacer(minLength:0)
-            }.frame(height:34).overlay(Handle(board:board) { board.setMode(.pinned) })
+            }.frame(height:34).overlay(Handle(board:board,click:board.dismiss)).help("单击收起 · 拖动移位")
             HStack(spacing:1) {
                 segment(.sessions, board.state.running)
                 segment(.todos, board.state.remaining)
             }.padding(3).background(.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:11))
-            Glyph(icon:board.mode == .pinned ? "pin.fill" : "pin",tip:board.mode == .pinned ? "取消固定，移开后收起" : "固定展开",
-                  color:board.mode == .pinned ? coral : .secondary) {
-                board.setMode(board.mode == .pinned ? .peek : .pinned)
-            }
             Glyph(icon:"chevron.up",tip:"收成灵动岛  Esc") { board.dismiss() }
         }
     }
@@ -321,7 +317,7 @@ private struct TodoTile: View {
             Divider()
             Button("删除任务…",role:.destructive) {
                 board.deleteTarget = todo
-                board.setMode(.pinned)
+                board.setMode(.expanded)
             }.disabled(board.draft != nil)
         }
     }

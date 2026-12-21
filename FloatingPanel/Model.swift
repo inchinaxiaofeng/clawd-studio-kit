@@ -67,7 +67,7 @@ struct Draft: Equatable {
 }
 
 enum Tab: String { case sessions = "会话", todos = "待办" }
-enum Mode { case compact, peek, pinned }
+enum Mode { case compact, expanded }
 
 struct Focus {
     let id: Int
@@ -216,7 +216,7 @@ final class Board: ObservableObject {
         #if !TEST
         prefs.set(tab.rawValue, forKey: "tab")
         #endif
-        setMode(.pinned)
+        setMode(.expanded)
     }
     func setMode(_ value: Mode) {
         if mode == .compact && value != .compact { openingClawd() }
