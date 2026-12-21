@@ -123,7 +123,15 @@ extension PanelApp {
             let running = board.state.sessions[0], agy = board.state.sessions[1], done = board.state.sessions[2]
             verify(running.project == done.project && running.link != done.link,"same project, distinct links")
             verify(running.link?.absoluteString == "codex://threads/00000000-0000-0000-0000-000000000001","Codex thread URL")
-            verify(agy.link?.absoluteString == "googlegemini://conversation/00000000-0000-0000-0000-000000000002","Gemini conversation URL")
+            verify(agy.link == nil,"never send agent UUIDs to the Gemini chat URL handler")
+            let agentID = UUID(uuidString:agy.conversationID!)!
+            let root = UUID(uuidString:"00000000-0000-0000-0000-000000000004")!
+            let db = URL(fileURLWithPath:ProcessInfo.processInfo.environment["HOME"]!).appendingPathComponent("test.db")
+            verify(Antigravity.rootID(agentID,database:db) == root,"resolve nested agent parents")
+            let page = URL(string:"http://127.0.0.1:54500/c/\(root)?example=true")!
+            verify(Antigravity.conversation(page,on:page) == root,"verify destination by UUID without query")
+            let mismatch = URL(string:"http://127.0.0.1:54499/c/\(root)")!
+            verify(Antigravity.conversation(mismatch,on:page) == nil,"reject unrelated local service")
             verify(Session(id:"codex:../other?x",status:"IDLE",source:"codex").link == nil,"reject malformed ID")
             await board.jump(done)
             verify(board.mode == .expanded && board.state.unread == 1,"failed open keeps unread")
@@ -134,11 +142,23 @@ extension PanelApp {
             board.select(.sessions)
             await capture("jump")
             opened = nil
+            var agentOpened: UUID?
+            board.openAgent = { id in agentOpened = id; return root }
             let secondRow = NSPoint(x:115, y:panel.frame.height-138)
             mouse(.leftMouseDown,at:secondRow)
             mouse(.leftMouseUp,at:secondRow)
             await pause()
-            verify(opened == agy.link && board.mode == .compact,"click Gemini card by conversation ID")
+            verify(agentOpened == agentID && opened == nil && board.mode == .compact,"click agent card without opening Gemini chat URL")
+            board.advanceNotice()
+            board.select(.sessions)
+            board.openAgent = { _ in throw Antigravity.Failure.unconfirmed }
+            var unread = agy
+            unread.unread = true
+            await board.jump(unread)
+            verify(board.mode == .expanded && !board.saving && board.message == Antigravity.Failure.unconfirmed.rawValue,"unconfirmed jump keeps panel open")
+            board.openAgent = { _ in throw Antigravity.Failure.permission }
+            await board.jump(unread)
+            verify(board.mode == .expanded && board.message == Antigravity.Failure.permission.rawValue,"permission required without false success")
             verify(agy.resumeCommand?.hasSuffix(" --conversation 00000000-0000-0000-0000-000000000002") == true,"CLI recovery uses the same ID")
             bridge.stop()
             verify(bridge.events.last?.1["visible"] as? Bool == false,"release on quit")

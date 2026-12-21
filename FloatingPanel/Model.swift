@@ -34,13 +34,11 @@ struct Session: Codable, Identifiable, Equatable {
         return uuid.uuidString.lowercased()
     }
     var link: URL? {
-        guard let uuid = conversationID else { return nil }
-        if isCodex { return URL(string:"codex://threads/" + uuid) }
-        guard source == "antigravity" || source == nil else { return nil }
-        return URL(string:"googlegemini://conversation/" + uuid)
+        guard isCodex, let uuid = conversationID else { return nil }
+        return URL(string:"codex://threads/" + uuid)
     }
     var resumeCommand: String? {
-        guard let uuid = conversationID, link != nil else { return nil }
+        guard let uuid = conversationID, isCodex || source == "antigravity" || source == nil else { return nil }
         if isCodex { return "codex resume " + uuid }
         let bundled = "/Applications/Gemini.app/Contents/Helpers/agy"
         let agy = FileManager.default.isExecutableFile(atPath:bundled) ? bundled : "agy"
@@ -183,17 +181,14 @@ final class Board: ObservableObject {
     @Published var maxHeight: CGFloat = 610
     #if TEST
     var openConversation: (URL) -> Bool = { _ in false }
+    var openAgent: (UUID) async throws -> UUID = { _ in throw Antigravity.Failure.unavailable }
     #else
+    var openAgent: (UUID) async throws -> UUID = { try await Antigravity.open($0) }
     var openConversation: (URL) -> Bool = { url in
         let desktop = NSWorkspace.shared
         guard let handler = desktop.urlForApplication(toOpen:url),
               let bundleID = Bundle(url:handler)?.bundleIdentifier else { return false }
-        switch (url.scheme, bundleID) {
-        case ("codex","com.openai.codex"), ("googlegemini","com.google.GeminiMacOS"):
-            return desktop.open(url)
-        default:
-            return false
-        }
+        return url.scheme == "codex" && bundleID == "com.openai.codex" && desktop.open(url)
     }
     #endif
     var layout: () -> Void = {}
@@ -364,14 +359,34 @@ final class Board: ObservableObject {
     }
     func jump(_ s: Session) async {
         guard !saving else { return }
-        guard let url = s.link else { hint("缺少可用的会话 ID，请右键切换项目窗口"); return }
-        guard openConversation(url) else {
-            hint("未能打开会话，请右键复制恢复命令")
+        var parent = false
+        if let url = s.link {
+            guard openConversation(url) else {
+                hint("未能打开会话，请右键复制恢复命令")
+                return
+            }
+        } else if !s.isCodex, s.source == "antigravity" || s.source == nil,
+                  let raw = s.conversationID, let id = UUID(uuidString:raw) {
+            saving = true
+            defer { saving = false }
+            do {
+                let selected = try await openAgent(id)
+                parent = selected != id
+            } catch let reason as Antigravity.Failure {
+                hint(reason.rawValue)
+                return
+            } catch {
+                hint("未能打开 Antigravity，请右键复制恢复命令")
+                return
+            }
+        } else {
+            hint("无法识别会话 ID")
             return
         }
         messageTask?.cancel()
         message = nil
         dismiss()
+        if parent { announce("已定位到子任务所属的主会话") }
         // An empty workspace marks just this card read without invoking the
         // server's title-based AppleScript, which could steal focus back.
         if s.unread == true {

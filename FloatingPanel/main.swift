@@ -211,6 +211,11 @@ final class PanelApp: NSObject, NSApplicationDelegate {
     @objc func quit() { NSApp.terminate(nil) }
 }
 
+// A non-interactive check for local installation diagnostics. Never prompts.
+if CommandLine.arguments.contains("--check-accessibility") {
+    print(AXIsProcessTrusted() ? "allowed" : "not granted")
+    exit(0)
+}
 let app = NSApplication.shared
 let delegate = MainActor.assumeIsolated { PanelApp() }
 app.delegate = delegate

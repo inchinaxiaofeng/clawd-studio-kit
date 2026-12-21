@@ -248,6 +248,12 @@ private struct SessionTile: View {
                      NSPasteboard.general.setString(link.absoluteString,forType:.string)
                  }
              }
+             if !session.isCodex, let id = session.conversationID {
+                 Button("复制会话 ID") {
+                     NSPasteboard.general.clearContents()
+                     NSPasteboard.general.setString(id,forType:.string)
+                 }
+             }
              if let command = session.resumeCommand {
                  Button("复制恢复命令") {
                      NSPasteboard.general.clearContents()

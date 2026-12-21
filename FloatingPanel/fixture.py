@@ -10,11 +10,16 @@ import tempfile
 import threading
 import time
 import uuid
+import sqlite3
 
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     os.environ["HOME"] = str(root)
     os.environ["CLAWD_DAILY_DIR"] = str(root / "daily")
+    with sqlite3.connect(root / "test.db") as fixture:
+        fixture.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)")
+        fixture.executemany("INSERT INTO conversation_summaries VALUES (?,?)", [
+            (str(uuid.UUID(int=i)), str(uuid.UUID(int=i+1))) for i in (2,3)])
     scripts = root / ".gemini/config/scripts"
     scripts.mkdir(parents=True)
     shutil.copy("../scripts/clawd_daily_db.py", scripts)
