@@ -74,6 +74,7 @@ Path(sys.argv[sys.argv.index('-o')+1]).write_text(json.dumps(result))
 """)
         command("agy", """
 assert '--sandbox' in sys.argv and '--print' in sys.argv
+assert sys.argv[sys.argv.index('--print-timeout') + 1] == '1200s'
 assert 'synthetic report' in Path('report.html').read_text()
 if (Path.home()/'fail').exists(): print('invalid result')
 else: print('<html><body>synthetic report <a href="https://example.org/reference">source</a></body></html>')

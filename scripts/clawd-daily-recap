@@ -999,7 +999,7 @@ def polish_via_cli(html_path: Path, auto_open: bool) -> bool:
             source = Path(folder) / "report.html"
             source.write_bytes(original)
             proc = subprocess.run(
-                [agy, "--sandbox", "--disable-slash-commands", "--print-timeout", "1200", "--print", prompt],
+                [agy, "--sandbox", "--disable-slash-commands", "--print-timeout", "1200s", "--print", prompt],
                 cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, timeout=1230,
             )
