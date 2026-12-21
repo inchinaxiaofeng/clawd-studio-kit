@@ -222,8 +222,12 @@ private struct SessionTile: View {
                         Text(session.project).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                         Spacer(minLength:2)
                         if session.unread == true { Circle().fill(coral).frame(width:6,height:6) }
+                        if let badge = session.target?.badge {
+                            Text(badge).foregroundStyle(.secondary).fixedSize()
+                        }
                         Text(session.label).foregroundStyle(tint).fontWeight(.medium)
-                        Image(systemName:"arrow.up.right").font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
+                        Image(systemName:session.isCodex && session.link == nil ? "info.circle" : "arrow.up.right")
+                            .font(.system(size:10,weight:.medium)).foregroundStyle(.secondary)
                     }.font(.system(size:11))
                     HStack(alignment:.bottom,spacing:6) {
                         Text(session.task.flatMap { $0.isEmpty ? nil : $0 } ?? "等待新任务")
@@ -239,16 +243,17 @@ private struct SessionTile: View {
                 }
             }.modifier(Tile(accent:session.unread == true ? coral.opacity(0.65) : nil))
         }.buttonStyle(.plain)
-         .help("打开此会话 · 右键查看更多操作")
+         .help((session.target?.title ?? "打开此会话") + " · 右键查看更多操作")
          .contextMenu {
-             Button("打开此会话") { Task { await board.jump(session) } }
+             Button(session.target?.title ?? "打开此会话") { Task { await board.jump(session) } }
+                 .disabled(session.isCodex && session.link == nil)
              if let link = session.link {
-                 Button("复制会话链接") {
+                 Button("复制目标会话链接") {
                      NSPasteboard.general.clearContents()
                      NSPasteboard.general.setString(link.absoluteString,forType:.string)
                  }
              }
-             if !session.isCodex, let id = session.conversationID {
+             if let id = session.conversationID {
                  Button("复制会话 ID") {
                      NSPasteboard.general.clearContents()
                      NSPasteboard.general.setString(id,forType:.string)

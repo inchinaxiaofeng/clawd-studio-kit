@@ -19,7 +19,7 @@ if [[ "${1:-}" == "--test" ]]; then
     opts=(-D TEST test.swift)
     plutil -replace CFBundleIdentifier -string local.clawdstudio.float.tests "$build/Contents/Info.plist"
 fi
-swiftc main.swift Model.swift Views.swift SharedIsland.swift Antigravity.swift "${opts[@]}" -o "$build/Contents/MacOS/ClawdFloat"
+swiftc main.swift Model.swift Views.swift SharedIsland.swift Antigravity.swift CodexThreads.swift "${opts[@]}" -o "$build/Contents/MacOS/ClawdFloat"
 codesign --force --sign - "$build"
 codesign --verify --strict "$build"
 if [[ "${1:-}" == "--test" ]]; then

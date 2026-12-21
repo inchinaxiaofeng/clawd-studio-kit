@@ -1,11 +1,18 @@
 import AppKit
 import SwiftUI
 
-struct Session: Codable, Identifiable, Equatable {
+struct Session: Decodable, Identifiable, Equatable {
     let id: String
     let status: String
     var source: String?
     var workspace: String?
+    var workspacePath: String?
+    var createdAt: Double?
+    var lastEvent: String?
+    var target: CodexTarget?
+    enum CodingKeys: String, CodingKey {
+        case id, status, source, workspace, workspacePath, createdAt, lastEvent, task, unread, statusSince, updatedAt
+    }
     var task: String?
     var unread: Bool?
     var statusSince: Double?
@@ -34,12 +41,13 @@ struct Session: Codable, Identifiable, Equatable {
         return uuid.uuidString.lowercased()
     }
     var link: URL? {
-        guard isCodex, let uuid = conversationID else { return nil }
+        guard isCodex, let uuid = target?.id else { return nil }
         return URL(string:"codex://threads/" + uuid)
     }
     var resumeCommand: String? {
         guard let uuid = conversationID, isCodex || source == "antigravity" || source == nil else { return nil }
-        if isCodex { return "codex resume " + uuid }
+        if case .terminal(let id) = target { return "codex resume " + id }
+        if isCodex { return target?.id.map { "codex resume " + $0 } }
         let bundled = "/Applications/Gemini.app/Contents/Helpers/agy"
         let agy = FileManager.default.isExecutableFile(atPath:bundled) ? bundled : "agy"
         return agy + " --conversation " + uuid
@@ -58,7 +66,7 @@ struct Todo: Codable, Identifiable, Equatable {
     var done: Bool { status == "done" }
 }
 
-struct Snapshot: Codable, Equatable {
+struct Snapshot: Decodable, Equatable {
     var sessions: [Session] = []
     var todos: [Todo] = []
     var running: Int { sessions.filter(\.active).count }
@@ -127,7 +135,15 @@ struct Service {
         return data
     }
     func snapshot() async throws -> Snapshot {
-        try JSONDecoder().decode(Snapshot.self, from: await request("state"))
+        var snapshot = try JSONDecoder().decode(Snapshot.self, from: await request("state"))
+        if snapshot.sessions.contains(where: \.isCodex) {
+            let index = CodexThreads()
+            for i in snapshot.sessions.indices where snapshot.sessions[i].isCodex {
+                let target = index.resolve(snapshot.sessions[i])
+                snapshot.sessions[i].target = target
+            }
+        }
+        return snapshot
     }
     func post(_ path: String, _ payload: [String:Any]) async throws {
         struct Reply: Decodable { let ok: Bool }
@@ -360,7 +376,10 @@ final class Board: ObservableObject {
     func jump(_ s: Session) async {
         guard !saving else { return }
         var parent = false
-        if let url = s.link {
+        if s.isCodex {
+            let target = CodexThreads().resolve(s)
+            guard target == s.target else { hint("会话状态已变化，请刷新后重试"); await refresh(); return }
+            guard let url = s.link else { hint(target.title); return }
             guard openConversation(url) else {
                 hint("未能打开会话，请右键复制恢复命令")
                 return
@@ -386,6 +405,11 @@ final class Board: ObservableObject {
         messageTask?.cancel()
         message = nil
         dismiss()
+        if case .project = s.target {
+            announce("已请求打开同项目会话，原卡片保留未读")
+            return
+        }
+        if case .parent = s.target { announce("已请求打开所属主会话") }
         if parent { announce("已定位到子任务所属的主会话") }
         // An empty workspace marks just this card read without invoking the
         // server's title-based AppleScript, which could steal focus back.

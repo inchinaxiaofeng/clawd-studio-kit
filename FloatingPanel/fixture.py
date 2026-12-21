@@ -20,6 +20,29 @@ with tempfile.TemporaryDirectory() as tmp:
         fixture.execute("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT)")
         fixture.executemany("INSERT INTO conversation_summaries VALUES (?,?)", [
             (str(uuid.UUID(int=i)), str(uuid.UUID(int=i+1))) for i in (2,3)])
+    codex = root / ".codex"
+    codex.mkdir()
+    def uid(n):
+        return str(uuid.UUID(int=n))
+    with sqlite3.connect(codex / "state_5.sqlite") as index:
+        index.executescript("""
+            CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER, rollout_path TEXT,
+                cwd TEXT, created_at INTEGER, updated_at INTEGER, attached_thread_parent_id TEXT,
+                source TEXT, originator TEXT);
+            CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);
+        """)
+        for number, cwd in [(1, "/work/shared"), (3, "/work/shared"), (4, "/work/only"),
+                            (5, "/work/gone"), (6, "/work/archive"), (7, "/work/child"),
+                            (14, "/work/only"), (15, "/work/exec")]:
+            file = codex / ("rollout-test-" + uid(number) + ".jsonl")
+            if number != 5:
+                file.touch()
+            index.execute("INSERT INTO threads VALUES (?,?,?,?,?,?,?,?,?)",
+                          (uid(number), number == 6, str(file), cwd, 1000, 1100, uid(4) if number == 7 else None,
+                           "exec" if number == 15 else "vscode",
+                           {14: "codex-tui", 15: "codex_exec"}.get(number, "Codex Desktop")))
+        index.execute("INSERT INTO thread_spawn_edges VALUES (?,?)", (uid(1),uid(8)))
+        index.executemany("INSERT INTO thread_spawn_edges VALUES (?,?)", [(uid(9),uid(10)), (uid(10),uid(9))])
     scripts = root / ".gemini/config/scripts"
     scripts.mkdir(parents=True)
     shutil.copy("../scripts/clawd_daily_db.py", scripts)

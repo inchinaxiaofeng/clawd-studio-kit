@@ -120,6 +120,7 @@ extension PanelApp {
             verify(board.mail == nil && panel.frame.width == 214,"recover single island")
             board.cancel()
             board.select(.sessions)
+            await board.refresh()
             let running = board.state.sessions[0], agy = board.state.sessions[1], done = board.state.sessions[2]
             verify(running.project == done.project && running.link != done.link,"same project, distinct links")
             verify(running.link?.absoluteString == "codex://threads/00000000-0000-0000-0000-000000000001","Codex thread URL")
@@ -133,10 +134,45 @@ extension PanelApp {
             let mismatch = URL(string:"http://127.0.0.1:54499/c/\(root)")!
             verify(Antigravity.conversation(mismatch,on:page) == nil,"reject unrelated local service")
             verify(Session(id:"codex:../other?x",status:"IDLE",source:"codex").link == nil,"reject malformed ID")
+            let codex = CodexThreads()
+            func worker(_ number: Int, _ cwd: String = "/work/missing") -> Session {
+                var s = Session(id:"codex:00000000-0000-0000-0000-" + String(format:"%012x",number),
+                                status:"DONE", source:"codex",workspacePath:cwd,createdAt:1099,lastEvent:"SessionEnd",unread:true,updatedAt:1106)
+                s.target = codex.resolve(s)
+                return s
+            }
+            let only = worker(11,"/work/only")
+            let cli = worker(14)
+            verify(cli.link == nil && cli.resumeCommand == "codex resume " + cli.conversationID!,"CLI history is not a desktop destination")
+            verify(worker(15).link == nil,"do not open exec workers")
+            verify(worker(8).target == .parent(running.conversationID!),"explicit spawn parent")
+            verify(worker(7).target == .parent(only.target!.id!),"attached conversation parent")
+            verify(worker(9).target == .unavailable,"parent cycle blocked")
+            verify(worker(5).link == nil && worker(6).link == nil,"no links for missing files or archived threads")
+            verify(worker(12,"/work/shared").target == .ambiguous,"no guessing between multiple conversations")
+            verify(only.target == .project("00000000-0000-0000-0000-000000000004"),"labelled same-project fallback")
+            var old = only
+            old.createdAt = 5000
+            old.updatedAt = 5010
+            verify(codex.resolve(old) == .unavailable,"stale project rejected")
+            var launched = false
+            board.openConversation = { _ in launched = true; return true }
+            let absent = worker(13)
+            await board.jump(cli)
+            verify(!launched && board.mode == .expanded,"CLI click stays in panel")
+            await board.jump(absent)
+            verify(!launched && absent.link == nil && absent.resumeCommand == nil && board.mode == .expanded,"missing thread never reaches macOS")
+            await board.jump(old)
+            verify(!launched,"recheck stale card before dispatch")
+            board.openConversation = { _ in false }
             await board.jump(done)
             verify(board.mode == .expanded && board.state.unread == 1,"failed open keeps unread")
             var opened: URL?
             board.openConversation = { url in opened = url; return true }
+            await board.jump(only)
+            verify(opened == only.link && board.mode == .compact && board.state.unread == 1,"alternate opens saved target without clearing original unread")
+            board.advanceNotice()
+            board.select(.sessions)
             await board.jump(done)
             verify(opened == done.link && board.mode == .compact && board.state.unread == 0,"open selected thread then fold and mark read")
             board.select(.sessions)
