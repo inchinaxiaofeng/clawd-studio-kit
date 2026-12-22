@@ -5,6 +5,8 @@
 ## 本机接口
 
 - HUD 默认监听 `127.0.0.1:23338`。`GET /api/state` 返回 `sessions` 和 `todos`。会话至少包含字符串 `id` 和 `status`。保留来源前缀，避免不同客户端的会话混淆。
+- 卡片可选字段 `conversationTitle` 为本机会话标题，Codex 优先用重命名后的名称。无标题的命令行实验可用实验名和编号。仅在来源已确认时标注 `isCLI: true`。服务仅按可见会话的客户端和 ID 只读查询索引，标题不参与跳转。
+- `requestPreview` 为去除附件说明后的请求摘要。空串表示没有可用的独立摘要，请勿回显原始附件头。旧服务缺少此字段时可用 `task`。Hook 在截断前提取摘要，旧缓存若只剩附件头则等下次请求自然更新。
 - 原生端负责打开会话并判断是否确认。需要标记已读时，向 `POST /api/session/focus` 发送原始 `id` 和空字符串 `workspace`，只更新指定卡片。非空项目名保留给显式的项目窗口切换。
 - 待办使用 `POST /api/todo/add`、`toggle`、`delete` 和 `pomo`。编辑和跨优先级移动仍依赖已安装的 `clawd_daily_db.update_task`。变更该函数签名时要兼顾现有客户端。
 - 会话跟踪器通过 `local.clawdstudio.float` 判断宿主是否运行，避免重复的完成通知。宿主缺席时按套件原有规则通知。

@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -42,6 +43,7 @@ class WebActions(unittest.TestCase):
         modules.start()
         self.addCleanup(modules.stop)
         sys.modules.pop("clawd_daily_db", None)
+        sys.modules.pop("clawd_sessions", None)
         self.hud = runpy.run_path(str(SCRIPTS / "agy-hud-web"))
         self.db = self.hud["db"]
         assert self.db.DB_PATH.is_relative_to(root)
@@ -155,6 +157,50 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
                           headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=3) as response:
             self.assertTrue(json.load(response)["ok"])
+
+    def test_session_titles_use_client_and_id_not_project(self):
+        codex = self.root / ".codex"
+        codex.mkdir()
+        agy = self.root / ".gemini/antigravity"
+        agy.mkdir()
+        with sqlite3.connect(codex / "state_10.sqlite") as db:
+            db.execute("CREATE TABLE threads(id, name, title, source, originator)")
+            db.execute("INSERT INTO threads VALUES ('one','主对话','首次输入','vscode','Codex Desktop')")
+            db.execute("INSERT INTO threads VALUES ('two',NULL,'默认标题','cli','codex-tui')")
+        (codex / "state_9.sqlite").touch()
+        with sqlite3.connect(agy / "conversation_summaries.db") as db:
+            db.execute("CREATE TABLE conversation_summaries(conversation_id, title, source)")
+            db.executemany("INSERT INTO conversation_summaries VALUES (?,?,?)", [
+                ("one", "架构图", ""), ("two", "飞书桥接", ""),
+                ("three", "", "CORTEX_TRAJECTORY_SOURCE_CLI"),
+                ("fork", "", "CORTEX_TRAJECTORY_SOURCE_CLI")])
+        rows = {key: dict(id=key, workspace="same", status="RUNNING", task="继续")
+                for key in ["codex:one", "codex:two", "one", "two", "three"]}
+        rows["two"]["task"] = "飞书桥接"
+        rows["three"].update(workspacePath="/demo/runs/实验A/workspaces/3",
+                             task="Edit only task files in the current directory. Do not delegate or use the network.")
+        rows["fork"] = dict(rows["three"], id="fork", workspacePath="/demo/实验B/run2/fork/workspaces/3")
+        self.state.write_text(json.dumps({"sessions": rows}))
+        with patch.dict(os.environ, CODEX_HOME=str(codex)):
+            with urlopen(self.url + "/api/state", timeout=3) as response:
+                result = {row["id"]: row for row in json.load(response)["sessions"]}
+        self.assertEqual({k: r["conversationTitle"] for k, r in result.items()},
+                         {"codex:one": "主对话", "codex:two": "默认标题", "one": "架构图",
+                          "two": "飞书桥接", "three": "实验A · 3", "fork": "实验B/run2 · 3"})
+        self.assertEqual({k for k, r in result.items() if r.get("isCLI")}, {"codex:two", "three", "fork"})
+        self.assertEqual(result["one"]["requestPreview"], "继续")
+        self.assertEqual(result["two"]["requestPreview"], "")
+        self.assertEqual(result["three"]["requestPreview"], "")
+        self.assertEqual(json.loads(self.state.read_text())["sessions"], rows)
+
+    def test_missing_index_and_truncated_attachment_do_not_leak_filename(self):
+        row = dict(id="codex:demo", status="RUNNING", task="# Files mentioned by the user: ## codex-clipboard-123…")
+        self.state.write_text(json.dumps({"sessions": {row["id"]: row}}))
+        with patch.dict(os.environ, CODEX_HOME=str(self.root)):
+            (self.root / "state_5.sqlite").write_text("broken")
+            self.assertEqual(self.hud["load_sessions"](), [dict(row, requestPreview="")])
+            (self.root / "state_5.sqlite").unlink()
+            self.assertEqual(self.hud["load_sessions"](), [dict(row, requestPreview="")])
 
     def test_native_session_ack_does_not_switch_windows(self):
         # Same project and UUID, different clients. Only the exact card is read.

@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
 import clawd_daily_db as db  # noqa: E402
+from clawd_sessions import add_card_labels  # noqa: E402
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -45,7 +46,9 @@ def load_sessions() -> list:
         if it.get("status") in ("RUNNING", "BG_WAIT") or it.get("updatedAt", 0) >= cutoff
     ]
     items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
-    return items[:10]
+    visible = items[:10]
+    add_card_labels(visible)
+    return visible
 
 
 def mark_session_read(cid: str) -> None:
@@ -225,6 +228,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .main { min-width: 0; flex: 1; }
     .row1 { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
     .title { font-size: 13px; font-weight: 600; word-break: break-word; line-height: 1.38; }
+    #view-sessions .title, .preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .preview { color: #71675d; font-size: 12px; margin-top: 3px; }
     .done .title { text-decoration: line-through; color: #9c9488; }
     .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #8a8175; flex-shrink: 0; }
     .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: #8a8175; }
@@ -446,8 +451,10 @@ function render() {
   } else {
     sBox.innerHTML = state.sessions.map(s => {
       const running = s.status === 'RUNNING' || s.status === 'BG_WAIT';
-      const src = s.source === 'codex' ? 'Codex · ' : '';
-      const ws = src + ((s.workspace || '-').split('/').pop());
+      const src = s.source === 'codex' || (!s.source && s.id.startsWith('codex:')) ? 'Codex' : 'Antigravity';
+      const ws = [src, s.isCLI && '命令行', (s.workspace || '').split('/').pop()].filter(Boolean).join(' · ');
+      const preview = s.requestPreview ?? s.task;
+      const title = s.conversationTitle || preview || s.id.slice(-8);
       const since = s.statusSince || s.updatedAt || now;
       const tStr = running ? fmtDur(now - since) : (fmtDur(now - since) + '前');
       const cls = running ? 'card' : (s.unread ? 'card unread' : 'card done');
@@ -458,7 +465,8 @@ function render() {
       return `<div class="${cls}" onclick="api('/api/session/focus',{id:'${esc(s.id)}',workspace:'${esc(s.workspace||'')}'})">
         ${glyph}
         <div class="main">
-          <div class="row1"><span class="title">${esc(s.task || s.id.slice(0,8))}</span><span class="time">${tStr}</span></div>
+          <div class="row1"><span class="title">${esc(title)}</span><span class="time">${tStr}</span></div>
+          ${preview && preview !== title ? `<div class="preview">${esc(preview)}</div>` : ''}
           <div class="meta">${badge}<span>${esc(ws)}</span></div>
         </div>
       </div>`;

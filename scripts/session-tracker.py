@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
-from clawd_sessions import child_ids, excluded_agy, hidden_ids, is_child_workspace, internal_codex_prompt
+from clawd_sessions import (child_ids, excluded_agy, hidden_ids, is_child_workspace,
+                            internal_codex_prompt, request_preview)
 
 try:
     import clawd_daily_db as daily_db
@@ -363,6 +364,9 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 entry["workspacePath"] = ws_full
             if task:
                 entry["task"] = task
+            if raw_task:
+                # Keep the legacy task for reports and older clients.
+                entry["requestPreview"] = request_preview(raw_task)
             if model:
                 entry["model"] = model
             entry["updatedAt"] = ts

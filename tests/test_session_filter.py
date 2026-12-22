@@ -70,6 +70,19 @@ class SessionFilter(unittest.TestCase):
         self.assertEqual(self.visible()["codex:x"]["status"], "DONE")
         self.assertTrue(self.visible()["codex:x"]["unread"])
 
+    def test_preview_extracts_request_before_truncation_and_survives_stop(self):
+        header = "# Files mentioned by the user:\n\n## codex-clipboard-" + "a" * 150 + ".png\n"
+        image = '<image name="[Image #1]" path="/tmp/image.png"></image>'
+        self.emit("card", "UserPromptSubmit", prompt=header + "## My request:\n请检查\n这个问题 " + image)
+        self.emit("card", "Stop")
+        row = self.visible()["codex:card"]
+        self.assertTrue(row["task"].startswith("# Files mentioned"))
+        self.assertEqual(row["requestPreview"], "请检查 这个问题")
+        self.emit("card", "UserPromptSubmit", prompt=header + "## My request for Codex:\n" + image)
+        self.assertEqual(self.visible()["codex:card"]["requestPreview"], "")
+        self.emit("card", "UserPromptSubmit", prompt="解释一下 ## My request: 这行")
+        self.assertEqual(self.visible()["codex:card"]["requestPreview"], "解释一下 ## My request: 这行")
+
     def test_end_with_project_task_or_error_survives_sync(self):
         self.emit("project", "SessionEnd", cwd="/work/demo")
         self.emit("task", "SessionEnd", cwd="/", prompt="real")

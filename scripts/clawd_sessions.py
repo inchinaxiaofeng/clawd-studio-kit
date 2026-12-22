@@ -1,6 +1,7 @@
-"""Identify internal work by its source metadata or a known application prompt."""
+"""Classify sessions and prepare display labels without changing routing IDs."""
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -73,3 +74,89 @@ def excluded_agy(workspaces):
     hidden = hidden_ids()
     return children | {cid for cid, path in workspaces.items()
                        if cid in hidden or is_child_workspace(path)}
+
+
+def request_preview(text):
+    """Extract the actual request before a long attachment list gets truncated."""
+    if not isinstance(text, str):
+        return ""
+    text = text.strip()
+    if text.startswith("# Files mentioned by the user:"):
+        marker = re.search(r"## My request(?: for Codex)?:", text)
+        if not marker:
+            return ""  # Legacy cache may contain only the first 120 characters.
+        text = text[marker.end():]
+    text = re.sub(r'<image\s+name="\[Image #\d+\]"[^>]*>\s*</image>', " ", text)
+    text = " ".join(text.split())
+    return text[:119] + "…" if len(text) > 120 else text
+
+
+def _card_index(ids, codex):
+    """One read-only query per client, restricted to IDs in the visible page."""
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    try:
+        if codex:
+            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            indexes = [p for p in home.glob("state_*.sqlite") if p.stem[6:].isdigit()]
+            if not indexes:
+                return {}
+            db = max(indexes, key=lambda p: int(p.stem[6:]))
+            table, key = "threads", "id"
+        else:
+            db = Path.home() / ".gemini/antigravity/conversation_summaries.db"
+            table, key = "conversation_summaries", "conversation_id"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+            columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            fields = ["name", "title", "source", "originator"] if codex else ["title", "source"]
+            select = ", ".join(f if f in columns else "NULL" for f in fields)
+            rows = conn.execute(f"SELECT {key}, {select} FROM {table} WHERE {key} IN ({marks})", ids)
+            return {row[0]: dict(zip(fields, row[1:])) for row in rows}
+    except (OSError, sqlite3.Error, ValueError):
+        return {}
+
+
+def _experiment_label(workspace):
+    """Relay uses <run>/workspaces/<number> or <case>/<run>/fork/workspaces/<number>."""
+    path = Path(workspace)
+    if path.parent.name != "workspaces" or not path.name.isdigit():
+        return ""
+    run = path.parent.parent
+    label = run.name
+    if label == "fork" and run.parent.name:
+        label = "/".join(filter(None, (run.parent.parent.name, run.parent.name)))
+    return f"{label} · {path.name}" if label else ""
+
+
+def add_card_labels(items):
+    """Enrich the response only. A project name is never a conversation key."""
+    groups = {True: [], False: []}
+    for item in items:
+        cid = item.get("id", "")
+        source = item.get("source")
+        if not isinstance(cid, str) or source not in (None, "codex", "antigravity"):
+            continue
+        codex = source == "codex" or (source is None and cid.startswith("codex:"))
+        groups[codex].append((cid.removeprefix("codex:") if codex else cid, item))
+    for codex, group in groups.items():
+        index = _card_index([cid for cid, _ in group], codex)
+        for cid, item in group:
+            info = index.get(cid, {})
+            cli = (info.get("source") in ("cli", "CORTEX_TRAJECTORY_SOURCE_CLI")
+                   or info.get("originator") == "codex-tui")
+            title = (request_preview(info.get("name")) or request_preview(info.get("title"))
+                     or request_preview(item.get("title")))
+            preview = item.get("requestPreview")
+            if not isinstance(preview, str):
+                preview = request_preview(item.get("task"))
+            if cli:
+                item["isCLI"] = True
+                experiment = _experiment_label(item.get("workspacePath") or item.get("workspace") or "")
+                title = title or experiment
+                if experiment and preview.startswith("Edit only task files in the current directory. Do not delegate"):
+                    preview = ""
+            if title:
+                item["conversationTitle"] = title
+            if title or "task" in item or "requestPreview" in item:
+                item["requestPreview"] = "" if preview == title else preview
