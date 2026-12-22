@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 AUTO = "This is an app-generated request for a suggested next user message. The user did not write this."
+MEMORY = "## Memory Writing Agent: Phase 2 (Consolidation)\n\nYou are a Memory Writing Agent. Your job: consolidate raw memories."
 PARENT = "00000000-0000-0000-0000-000000000001"
 
 
@@ -108,6 +109,51 @@ class SessionFilter(unittest.TestCase):
         self.emit("x", "UserPromptSubmit", prompt="解释一下 " + AUTO)
         self.assertEqual(self.visible()["codex:x"]["status"], "RUNNING")
         self.assertEqual(len(self.db.list_ai_sessions()), 1)
+
+    def test_memory_consolidation_is_hidden_but_user_tasks_survive(self):
+        cwd = str(self.home / ".codex/memories")
+        self.emit("auto", "UserPromptSubmit", cwd=cwd, prompt=MEMORY)
+        self.emit("auto", "PostToolUse")
+        self.emit("auto", "Stop", error="background error")
+        self.emit("auto", "SessionEnd")
+        self.assertFalse(self.visible())
+        self.assertFalse(self.db.list_ai_sessions())
+        self.assertFalse(self.hook["EVENTS_FILE"].exists())
+        self.alert.assert_not_called()
+        self.emit("auto", "UserPromptSubmit", cwd=cwd, prompt="帮我整理项目记忆")
+        self.emit("sample", "UserPromptSubmit", cwd="/project/memories", prompt=MEMORY)
+        self.assertEqual(set(self.visible()), {"codex:auto", "codex:sample"})
+        self.assertEqual(len(self.db.list_ai_sessions()), 2)
+
+    def test_memory_migration_filters_feed_and_index_without_erasing_original_rows(self):
+        self.state.parent.mkdir(exist_ok=True)
+        task = " ".join(MEMORY.split())
+        info = dict(workspace=".codex/memories", task=task, status="RUNNING")
+        keep = {"codex:01keep": dict(info, task="Memory Writing Agent 是什么？", unread=True)}
+        self.state.write_text(json.dumps({"sessions": {**keep, "codex:01internal": info}}))
+        feed = self.hook["EVENTS_FILE"]
+        legit = dict(cid="codex:01", workspace=".codex/memories", task="real")
+        auto = dict(legit, task=self.hook["clean_text"](task, 80))
+        feed.write_text(json.dumps(auto) + "\n" + json.dumps(legit) + "\n")
+        self.db.record_ai_session("codex:01internal", workspace=".codex/memories", title=task, source="codex")
+        self.hook["sync_only"]()
+        self.assertEqual(self.visible(), keep)
+        self.assertEqual(json.loads(feed.read_text()), legit)
+        self.assertFalse(self.db.list_ai_sessions())
+        with self.db.transaction() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM ai_sessions").fetchone()[0], 1)
+
+    def test_recap_skips_memory_request_and_reply_only(self):
+        now = datetime.now().astimezone().isoformat()
+        folder = self.home / ".codex/sessions"
+        folder.mkdir(parents=True)
+        rows = [dict(type="session_meta", payload=dict(cwd=str(self.home / ".codex/memories")))]
+        for kind, message in [("user_message", MEMORY), ("agent_message", "internal"),
+                              ("user_message", "real"), ("agent_message", "answer")]:
+            rows.append(dict(timestamp=now, type="event_msg", payload=dict(type=kind, message=message)))
+        (folder / "one.jsonl").write_text("\n".join(map(json.dumps, rows)))
+        result = self.recap["extract_codex_sessions"](now[:10])
+        self.assertEqual([item[2] for item in result[0]["events"]], ["real", "answer"])
 
     def test_real_unread_and_index_survive_suggestion_in_same_thread(self):
         self.emit("x", "UserPromptSubmit", prompt="我的工作")

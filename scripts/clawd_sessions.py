@@ -7,6 +7,7 @@ import sqlite3
 
 
 SUGGESTION = "This is an app-generated request for a suggested next user message."
+_CONSOLIDATION = "## Memory Writing Agent: Phase 2 (Consolidation) You are a Memory Writing Agent."
 # AGY also sends a shortened <parent UUID>/<worktree> as the workspace.
 _CHILD_DIR = re.compile(
     r"^(?:.*/\.gemini/antigravity/worktrees/)?"
@@ -17,6 +18,19 @@ _CHILD_DIR = re.compile(
 
 def is_suggestion(text):
     return isinstance(text, str) and text.lstrip().startswith(SUGGESTION)
+
+
+def internal_codex_prompt(text, workspace):
+    """Match the generated prompt and memory directory together, including short HUD paths."""
+    if is_suggestion(text):
+        return True
+    if not isinstance(text, str) or not workspace:
+        return False
+    if Path(workspace).parts[-2:] != (".codex", "memories"):
+        return False
+    prefix = " ".join(text[:256].split())
+    # The 80-character event feed replaces the last period with an ellipsis.
+    return prefix.startswith(_CONSOLIDATION) or prefix == _CONSOLIDATION[:-1] + "…"
 
 
 def is_child_workspace(path):

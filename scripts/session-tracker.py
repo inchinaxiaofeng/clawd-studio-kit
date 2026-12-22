@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
-from clawd_sessions import child_ids, excluded_agy, hidden_ids, is_child_workspace, is_suggestion
+from clawd_sessions import child_ids, excluded_agy, hidden_ids, is_child_workspace, internal_codex_prompt
 
 try:
     import clawd_daily_db as daily_db
@@ -279,6 +279,10 @@ def write_state(sessions: dict, ts: float) -> None:
     os.replace(tmp, STATE_FILE)
 
 
+def internal_codex_entry(entry: dict) -> bool:
+    return internal_codex_prompt(entry.get("task"), entry.get("workspacePath") or entry.get("workspace"))
+
+
 def empty_codex_end(entry: dict) -> bool:
     """A lone, successful shutdown with no project or turn is not a task."""
     return (entry.get("lastEvent") == "SessionEnd" and entry.get("status") == "DONE"
@@ -326,8 +330,9 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             )
             hidden = hidden_ids()
             if source == "codex":
-                # Preserve a genuine thread if a suggestion is requested within it.
-                internal = is_suggestion(raw_task)
+                # An internal turn must not overwrite a genuine thread.
+                internal = internal_codex_prompt(
+                    raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
                 if cid in hidden and event == "UserPromptSubmit" and raw_task and not internal:
                     del hidden[cid]
                     save_hidden(hidden, ts)
@@ -341,7 +346,7 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 if cid not in hidden or ts - hidden[cid] > 86400:
                     hidden[cid] = ts
                     save_hidden(hidden, ts)
-                if entry and (source != "codex" or not entry.get("task") or is_suggestion(entry.get("task"))):
+                if entry and (source != "codex" or not entry.get("task") or internal_codex_entry(entry)):
                     del sessions[cid]
                     write_state(sessions, ts)
                 return
@@ -492,7 +497,7 @@ def filter_existing(sessions: dict, ts: float) -> None:
     removed = excluded_agy({cid: row.get("workspacePath") or row.get("workspace")
                             for cid, row in sessions.items() if not cid.startswith("codex:")})
     removed.update(cid for cid, row in sessions.items()
-                   if cid.startswith("codex:") and is_suggestion(row.get("task")))
+                   if cid.startswith("codex:") and internal_codex_entry(row))
     # Drop empty end events without suppressing later turns under the same ID.
     empty_ends = set()
     for cid, row in list(sessions.items()):
@@ -513,7 +518,7 @@ def filter_existing(sessions: dict, ts: float) -> None:
                 try:
                     event = json.loads(line)
                     prefix = event.get("cid", "")
-                    if prefix.startswith("codex:") and is_suggestion(event.get("task")):
+                    if prefix.startswith("codex:") and internal_codex_entry(event):
                         continue
                     if (event.get("status") == "DONE" and not event.get("task")
                             and (prefix, event.get("workspace"), event.get("ts")) in empty_ends):

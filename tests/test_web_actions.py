@@ -149,6 +149,13 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         rows = self.db.list_today_tasks()
         self.assertEqual([(r["status"], r["is_daily"]) for r in rows], [("todo", 0), ("done", 1)])
 
+    def native_ack(self, cid):
+        request = Request(self.url + "/api/session/focus",
+                          data=json.dumps({"id": cid, "workspace": ""}).encode(),
+                          headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=3) as response:
+            self.assertTrue(json.load(response)["ok"])
+
     def test_native_session_ack_does_not_switch_windows(self):
         # Same project and UUID, different clients. Only the exact card is read.
         cid = "00000000-0000-0000-0000-000000000001"
@@ -159,11 +166,7 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         }
         self.state.write_text(json.dumps({"sessions": sessions}))
         with patch("subprocess.Popen") as launch:
-            request = Request(self.url + "/api/session/focus",
-                              data=json.dumps({"id": cid, "workspace": ""}).encode(),
-                              headers={"Content-Type": "application/json"})
-            with urlopen(request, timeout=3) as response:
-                self.assertTrue(json.load(response)["ok"])
+            self.native_ack(cid)
             with urlopen(self.url + "/api/state", timeout=3) as response:
                 state = json.load(response)
             launch.assert_not_called()
@@ -173,6 +176,32 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         for todo in state["todos"]:
             self.assertTrue({"id", "title", "priority", "status", "due_time",
                              "is_daily", "pomo_count"}.issubset(todo))
+
+    def test_antigravity_ack_after_last_card_moves(self):
+        now = time.time()
+        ids = [f"00000000-0000-0000-0000-{i:012d}" for i in range(1, 12)]
+        sessions = {
+            cid: dict(id=cid, source="antigravity", workspace="/tmp/demo",
+                      status="DONE", unread=True, updatedAt=now - i)
+            for i, cid in enumerate(ids)
+        }
+        self.state.write_text(json.dumps({"sessions": sessions}))
+        with urlopen(self.url + "/api/state", timeout=3) as response:
+            target = json.load(response)["sessions"][-1]["id"]
+        self.assertEqual(target, ids[9])
+
+        # Another conversation becomes active while the native app navigates.
+        sessions[ids[10]]["status"] = "RUNNING"
+        self.state.write_text(json.dumps({"sessions": sessions}))
+        with urlopen(self.url + "/api/state", timeout=3) as response:
+            visible = json.load(response)["sessions"]
+        self.assertNotIn(target, [row["id"] for row in visible])
+        with patch("subprocess.Popen") as launch:
+            for cid in (target, visible[-1]["id"], target):
+                self.native_ack(cid)
+                sessions[cid]["unread"] = False
+                self.assertEqual(json.loads(self.state.read_text())["sessions"], sessions)
+            launch.assert_not_called()
 
     def test_report_errors(self):
         with patch.dict(self.hud["REPORT_STATE"], busy=True):

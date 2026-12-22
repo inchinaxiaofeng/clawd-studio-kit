@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
 import clawd_daily_db as db  # noqa: E402
-from clawd_sessions import excluded_agy, is_suggestion
+from clawd_sessions import excluded_agy, internal_codex_prompt
 
 AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
@@ -327,7 +327,7 @@ def extract_codex_sessions(target_day: str) -> list:
 
     results = []
     for fp in sorted(files):
-        suggesting = False
+        internal_turn = False
         cwd = ""
         events = []
         try:
@@ -357,11 +357,11 @@ def extract_codex_sessions(target_day: str) -> list:
                             continue
                     else:
                         continue
-                    # The suggestion request can precede midnight. Suppress its reply
+                    # An internal request can precede midnight. Suppress its reply
                     # too, but resume at the next real user turn in the same file.
                     if role == "user" and raw.strip():
-                        suggesting = is_suggestion(raw)
-                    if suggesting:
+                        internal_turn = internal_codex_prompt(raw, cwd)
+                    if internal_turn:
                         continue
                     dt = parse_iso_local(obj.get("timestamp") or "")
                     if not dt or dt.strftime("%Y-%m-%d") != target_day:
