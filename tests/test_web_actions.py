@@ -148,6 +148,31 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         rows = self.db.list_today_tasks()
         self.assertEqual([(r["status"], r["is_daily"]) for r in rows], [("todo", 0), ("done", 1)])
 
+    def test_native_session_ack_does_not_switch_windows(self):
+        # Same project and UUID, different clients. Only the exact card is read.
+        cid = "00000000-0000-0000-0000-000000000001"
+        sessions = {
+            key: dict(id=key, source=source, status="DONE", workspace="/tmp/demo",
+                      unread=True, updatedAt=datetime.now().timestamp())
+            for key, source in [(cid, "antigravity"), ("codex:" + cid, "codex")]
+        }
+        self.state.write_text(json.dumps({"sessions": sessions}))
+        with patch("subprocess.Popen") as launch:
+            request = Request(self.url + "/api/session/focus",
+                              data=json.dumps({"id": cid, "workspace": ""}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=3) as response:
+                self.assertTrue(json.load(response)["ok"])
+            with urlopen(self.url + "/api/state", timeout=3) as response:
+                state = json.load(response)
+            launch.assert_not_called()
+        sessions[cid]["unread"] = False
+        self.assertEqual({row["id"]: row for row in state["sessions"]}, sessions)
+        self.assertTrue(state["todos"])
+        for todo in state["todos"]:
+            self.assertTrue({"id", "title", "priority", "status", "due_time",
+                             "is_daily", "pomo_count"}.issubset(todo))
+
     def test_report_errors(self):
         with patch.dict(self.hud["REPORT_STATE"], busy=True):
             self.post("recap", 409)
