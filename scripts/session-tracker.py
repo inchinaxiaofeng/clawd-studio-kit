@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+from clawd_sessions import child_ids, excluded_agy, hidden_ids, is_child_workspace, is_suggestion
+
 try:
     import clawd_daily_db as daily_db
 except Exception:
@@ -20,6 +22,7 @@ except Exception:
 LONG_TASK_NOTIFY_SECONDS = 20.0
 
 CACHE_DIR = Path.home() / ".cache"
+HIDDEN_FILE = CACHE_DIR / "agy-internal-sessions.json"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
 LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 EVENTS_FILE = CACHE_DIR / "agy-events.log"
@@ -181,6 +184,15 @@ def parse_rfc3339(val: str) -> float:
         return 0.0
 
 
+def save_hidden(hidden: dict, ts: float) -> None:
+    # Later tool and terminal events often have no prompt or workspace.
+    recent = {k: v for k, v in hidden.items() if v >= ts - PRUNE_AFTER_SECONDS}
+    tmp = HIDDEN_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(recent), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, HIDDEN_FILE)
+
+
 def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
     addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
     token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
@@ -212,11 +224,22 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
     except Exception:
         return
 
-    for conv in data.get("conversations") or []:
+    conversations = data.get("conversations") or []
+    hidden = hidden_ids()
+    excluded = child_ids(c.get("id") for c in conversations if c.get("id"))
+    changed = False
+    for conv in conversations:
         cid = conv.get("id") or ""
         if not cid or cid == skip_cid:
             continue
         state = conv.get("state") or {}
+        if (cid in hidden or cid in excluded or conv.get("parentConversationId") or state.get("parentConversationId")
+                or conv.get("parent_conversation_id")):
+            sessions.pop(cid, None)
+            if cid not in hidden:
+                hidden[cid] = ts
+                changed = True
+            continue
         ann = conv.get("annotations") or {}
         run_state = state.get("runState") or ""
         upd = parse_rfc3339(state.get("updateTime") or "") or ts
@@ -245,6 +268,23 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
                 entry["statusSince"] = upd
         entry["updatedAt"] = max(entry.get("updatedAt", 0), upd)
         sessions[cid] = entry
+    if changed:
+        save_hidden(hidden, ts)
+
+
+def write_state(sessions: dict, ts: float) -> None:
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def empty_codex_end(entry: dict) -> bool:
+    """A lone, successful shutdown with no project or turn is not a task."""
+    return (entry.get("lastEvent") == "SessionEnd" and entry.get("status") == "DONE"
+            and entry.get("createdAt") is not None and entry["createdAt"] == entry.get("updatedAt")
+            and (entry.get("workspacePath") or entry.get("workspace")) in (None, "", "-", "/")
+            and not any(entry.get(key) for key in ("turnStartTs", "task", "title", "unread", "error")))
 
 
 def update_state(payload: dict, source: str = "antigravity") -> None:
@@ -282,10 +322,30 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 or payload.get("prompt")
                 or payload.get("user_prompt")
                 or payload.get("message")
-                or entry.get("task")
                 or ""
             )
-            task = clean_text(str(raw_task))
+            hidden = hidden_ids()
+            if source == "codex":
+                # Preserve a genuine thread if a suggestion is requested within it.
+                internal = is_suggestion(raw_task)
+                if cid in hidden and event == "UserPromptSubmit" and raw_task and not internal:
+                    del hidden[cid]
+                    save_hidden(hidden, ts)
+                if event == "SessionStart" and not entry and not raw_task:
+                    return  # Wait for the prompt to classify this new session.
+            else:
+                internal = bool(payload.get("parentConversationId") or payload.get("parent_conversation_id")
+                                or is_child_workspace(ws_full) or is_child_workspace(entry.get("workspace"))
+                                or (cid not in hidden and cid in child_ids([cid])))
+            if internal or cid in hidden:
+                if cid not in hidden or ts - hidden[cid] > 86400:
+                    hidden[cid] = ts
+                    save_hidden(hidden, ts)
+                if entry and (source != "codex" or not entry.get("task") or is_suggestion(entry.get("task"))):
+                    del sessions[cid]
+                    write_state(sessions, ts)
+                return
+            task = clean_text(str(raw_task or entry.get("task") or ""))
             model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
             transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
 
@@ -365,6 +425,8 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 entry["terminationReason"] = reason
                 entry["fullyIdle"] = fully_idle
                 entry["error"] = err
+                if source == "codex" and cid not in sessions and empty_codex_end(entry):
+                    return
                 if new_status in ("DONE", "ERROR") and prev_status in ("RUNNING", "BG_WAIT"):
                     entry["unread"] = True
 
@@ -420,14 +482,57 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 if v.get("status") in ("RUNNING", "BG_WAIT") or v.get("updatedAt", 0) >= cutoff
             }
 
-            tmp = STATE_FILE.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, STATE_FILE)
+            write_state(sessions, ts)
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def filter_existing(sessions: dict, ts: float) -> None:
+    """Migrate old cache entries under the same lock as incoming hooks."""
+    removed = excluded_agy({cid: row.get("workspacePath") or row.get("workspace")
+                            for cid, row in sessions.items() if not cid.startswith("codex:")})
+    removed.update(cid for cid, row in sessions.items()
+                   if cid.startswith("codex:") and is_suggestion(row.get("task")))
+    # Drop empty end events without suppressing later turns under the same ID.
+    empty_ends = set()
+    for cid, row in list(sessions.items()):
+        if cid.startswith("codex:") and empty_codex_end(row):
+            empty_ends.add((cid[:8], row.get("workspace"), row["updatedAt"]))
+            del sessions[cid]
+    if removed or empty_ends:
+        # The terminal event feed stores only an eight-character ID prefix.
+        # Never discard a Codex event by prefix or a colliding AGY prefix.
+        child_keys = {(cid[:8], sessions[cid].get("workspace")) for cid in removed
+                      if not cid.startswith("codex:")}
+        kept_keys = {(cid[:8], row.get("workspace")) for cid, row in sessions.items() if cid not in removed}
+        child_keys -= kept_keys
+        if EVENTS_FILE.exists():
+            lines = EVENTS_FILE.read_text(encoding="utf-8").splitlines(keepends=True)
+            kept = []
+            for line in lines:
+                try:
+                    event = json.loads(line)
+                    prefix = event.get("cid", "")
+                    if prefix.startswith("codex:") and is_suggestion(event.get("task")):
+                        continue
+                    if (event.get("status") == "DONE" and not event.get("task")
+                            and (prefix, event.get("workspace"), event.get("ts")) in empty_ends):
+                        continue
+                    if (prefix, event.get("workspace")) in child_keys:
+                        continue
+                except (ValueError, AttributeError, TypeError):
+                    pass
+                kept.append(line)
+            if kept != lines:
+                tmp = EVENTS_FILE.with_suffix(".tmp")
+                tmp.write_text("".join(kept), encoding="utf-8")
+                os.replace(tmp, EVENTS_FILE)
+    if removed:
+        hidden = hidden_ids()
+        for cid in removed:
+            sessions.pop(cid)
+            hidden[cid] = ts
+        save_hidden(hidden, ts)
 
 
 def sync_only() -> None:
@@ -436,22 +541,13 @@ def sync_only() -> None:
     with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
-            data = {}
-            if STATE_FILE.exists():
-                try:
-                    data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                except Exception:
-                    data = {}
-            sessions = data.get("sessions")
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+            sessions = data.get("sessions", {})
             if not isinstance(sessions, dict):
-                sessions = {}
+                raise ValueError("Unexpected session cache format")
+            filter_existing(sessions, ts)
             sync_from_ls(sessions, ts)
-            tmp = STATE_FILE.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            os.replace(tmp, STATE_FILE)
+            write_state(sessions, ts)
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 

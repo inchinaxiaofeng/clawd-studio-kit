@@ -20,6 +20,7 @@ class NotificationTests(unittest.TestCase):
         self.db = Mock()
         with patch.dict(os.environ, {"HOME": home.name}, clear=True), \
              patch.dict(sys.modules, clawd_daily_db=self.db), patch.object(sys, "path", sys.path.copy()):
+            sys.path.insert(0, str(TRACKER.parent))
             self.hook = runpy.run_path(str(TRACKER))
         self.assertEqual(self.hook["STATE_FILE"].parent, Path(home.name) / ".cache")
         self.notify = self.db.send_desktop_notify

@@ -30,7 +30,7 @@ cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="ut
 PY
 
 # 2. Copy core scripts
-for f in clawd_daily_db.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web; do
+for f in clawd_sessions.py clawd_daily_db.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web; do
   cp "$KIT_DIR/scripts/$f" "$SCRIPTS_DST/$f"
   chmod +x "$SCRIPTS_DST/$f"
 done

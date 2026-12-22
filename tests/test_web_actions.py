@@ -27,6 +27,7 @@ class WebActions(unittest.TestCase):
         bin_dir.mkdir(parents=True)
         scripts = root / ".gemini/config/scripts"
         scripts.mkdir(parents=True)
+        shutil.copy(SCRIPTS / "clawd_sessions.py", scripts)
         shutil.copy(SCRIPTS / "clawd_daily_db.py", scripts)
         self.recap = bin_dir / "clawd-daily-recap"
         shutil.copy(SCRIPTS / self.recap.name, self.recap)

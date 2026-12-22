@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
 import clawd_daily_db as db  # noqa: E402
+from clawd_sessions import excluded_agy, is_suggestion
 
 AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
@@ -244,7 +245,11 @@ def extract_antigravity_sessions(target_day: str) -> list:
                 continue
 
     results = []
+    # The transcript glob can rediscover children removed from the session index.
+    excluded = excluded_agy({cid: meta["workspace"] for cid, meta in candidates.items()})
     for cid, meta in candidates.items():
+        if cid in excluded:
+            continue
         tp = meta["path"]
         if not tp.exists():
             continue
@@ -322,6 +327,7 @@ def extract_codex_sessions(target_day: str) -> list:
 
     results = []
     for fp in sorted(files):
+        suggesting = False
         cwd = ""
         events = []
         try:
@@ -337,31 +343,32 @@ def extract_codex_sessions(target_day: str) -> list:
                     pay = obj.get("payload") or {}
                     if t == "session_meta" and isinstance(pay, dict) and pay.get("cwd"):
                         cwd = str(pay["cwd"])
+                    if not isinstance(pay, dict):
+                        continue
+                    if t == "event_msg" and pay.get("type") in ("user_message", "agent_message"):
+                        role = "user" if pay["type"] == "user_message" else "assistant"
+                        raw = str(pay.get("message") or "")
+                    elif t == "response_item" and pay.get("type") == "message":
+                        role = pay.get("role")
+                        if role not in ("user", "assistant"):
+                            continue
+                        raw = extract_codex_text(pay.get("content"))
+                        if raw.startswith(("# AGENTS.md", "<environment_context>", "<INSTRUCTIONS>")):
+                            continue
+                    else:
+                        continue
+                    # The suggestion request can precede midnight. Suppress its reply
+                    # too, but resume at the next real user turn in the same file.
+                    if role == "user" and raw.strip():
+                        suggesting = is_suggestion(raw)
+                    if suggesting:
+                        continue
                     dt = parse_iso_local(obj.get("timestamp") or "")
                     if not dt or dt.strftime("%Y-%m-%d") != target_day:
                         continue
-                    hm = dt.strftime("%H:%M")
-                    if t == "event_msg" and isinstance(pay, dict):
-                        et = pay.get("type")
-                        if et == "user_message":
-                            msg = clean_snippet(str(pay.get("message") or ""))
-                            if msg:
-                                events.append((hm, "U", msg))
-                        elif et == "agent_message":
-                            msg = clean_snippet(str(pay.get("message") or ""))
-                            if msg:
-                                events.append((hm, "A", msg))
-                    elif t == "response_item" and isinstance(pay, dict) and pay.get("type") == "message":
-                        role = pay.get("role")
-                        if role in ("user", "assistant"):
-                            raw = extract_codex_text(pay.get("content"))
-                            if raw.startswith("# AGENTS.md") or raw.startswith("<environment_context>") or raw.startswith("<INSTRUCTIONS>"):
-                                continue
-                            msg = clean_snippet(raw)
-                            if msg:
-                                tag = "U" if role == "user" else "A"
-                                if not events or events[-1][2] != msg:
-                                    events.append((hm, tag, msg))
+                    msg = clean_snippet(raw)
+                    if msg and (t == "event_msg" or not events or events[-1][2] != msg):
+                        events.append((dt.strftime("%H:%M"), "U" if role == "user" else "A", msg))
         except Exception:
             continue
 

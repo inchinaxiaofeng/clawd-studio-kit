@@ -9,6 +9,8 @@ import subprocess
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
+from clawd_sessions import excluded_agy, is_suggestion
+
 DATA_DIR = Path.home() / ".local" / "share" / "clawd-daily"
 DB_PATH = DATA_DIR / "tasks.db"
 CONFIG_FILE = Path.home() / ".config" / "clawd-studio" / "config.json"
@@ -377,7 +379,10 @@ def list_ai_sessions(target_date: str = "") -> list:
             "SELECT * FROM ai_sessions WHERE work_date = ? ORDER BY first_ts ASC",
             (day,),
         ).fetchall()
-    return [dict(r) for r in rows]
+    # Keep historical index rows intact, including any user-authored turns.
+    excluded = excluded_agy({r["session_id"]: r["workspace"] for r in rows if r["source"] == "antigravity"})
+    return [dict(r) for r in rows if r["session_id"] not in excluded
+            and not (r["source"] == "codex" and is_suggestion(r["title"]))]
 
 
 def due_state(task: dict, now: datetime = None) -> str:

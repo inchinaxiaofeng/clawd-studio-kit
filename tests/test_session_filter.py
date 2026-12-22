@@ -1,0 +1,182 @@
+"""Exercise collection, sync and both report readers in a private test HOME."""
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+AUTO = "This is an app-generated request for a suggested next user message. The user did not write this."
+PARENT = "00000000-0000-0000-0000-000000000001"
+
+
+class SessionFilter(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        scripts = self.home / ".gemini/config/scripts"
+        scripts.mkdir(parents=True)
+        for module in ("clawd_sessions.py", "clawd_daily_db.py"):
+            shutil.copy(SCRIPTS / module, scripts)
+        for ctx in (patch.dict(os.environ, HOME=str(self.home), CLAWD_DAILY_DIR=str(self.home / "daily"),
+                               ANTIGRAVITY_LS_ADDRESS="", ANTIGRAVITY_CSRF_TOKEN=""),
+                    patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules)):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        for module in ("clawd_sessions", "clawd_daily_db"):
+            sys.modules.pop(module, None)
+        self.hook = runpy.run_path(str(SCRIPTS / "session-tracker.py"))
+        self.recap = runpy.run_path(str(SCRIPTS / "clawd-daily-recap"))
+        self.db = self.recap["db"]
+        self.state = self.hook["STATE_FILE"]
+        self.assertTrue(self.db.DB_PATH.is_relative_to(self.home))
+        self.notify = patch.object(self.db, "send_desktop_notify")
+        self.alert = self.notify.start()
+        self.addCleanup(self.notify.stop)
+        self.agy = self.home / ".gemini/antigravity"
+        self.agy.mkdir()
+
+    def children(self):
+        conn = sqlite3.connect(self.agy / "conversation_summaries.db")
+        self.addCleanup(conn.close)
+        with conn:
+            conn.execute("CREATE TABLE conversation_summaries(conversation_id, parent_conversation_id)")
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?,?)", [(PARENT, ""), ("child", PARENT)])
+
+    def emit(self, cid, event, source="codex", **fields):
+        self.hook["update_state"](dict(session_id=cid, hookEventName=event, **fields), source)
+
+    def visible(self):
+        return json.loads(self.state.read_text())["sessions"] if self.state.exists() else {}
+
+    def test_lone_codex_end_creates_neither_card_nor_event(self):
+        self.emit("x", "SessionEnd", cwd="/")
+        self.emit("y", "SessionStart")
+        self.emit("y", "SessionEnd")
+        self.assertFalse(self.visible())
+        self.assertFalse(self.hook["EVENTS_FILE"].exists())
+        self.assertFalse(self.db.list_ai_sessions())
+        self.alert.assert_not_called()
+        self.emit("x", "UserPromptSubmit", prompt="real", cwd="/")
+        self.emit("x", "SessionEnd", cwd="/")
+        self.assertEqual(self.visible()["codex:x"]["status"], "DONE")
+        self.assertTrue(self.visible()["codex:x"]["unread"])
+
+    def test_end_with_project_task_or_error_survives_sync(self):
+        self.emit("project", "SessionEnd", cwd="/work/demo")
+        self.emit("task", "SessionEnd", cwd="/", prompt="real")
+        self.emit("error", "SessionEnd", cwd="/", error="failed")
+        self.emit("bg", "SessionEnd", cwd="/", fullyIdle=False)
+        self.hook["sync_only"]()
+        self.assertEqual({k: v["status"] for k, v in self.visible().items()},
+                         {"codex:project": "DONE", "codex:task": "DONE",
+                          "codex:error": "ERROR", "codex:bg": "BG_WAIT"})
+
+    def test_sync_prunes_only_the_matching_empty_end_and_is_idempotent(self):
+        self.state.parent.mkdir(exist_ok=True)
+        row = dict(workspace="/", createdAt=101, updatedAt=101, lastEvent="SessionEnd", status="DONE")
+        keep = {"codex:01old": dict(row, createdAt=100), "codex:01unread": dict(row, unread=True),
+                "codex:01turn": dict(row, turnStartTs=99), "codex:01title": dict(row, title="real")}
+        self.state.write_text(json.dumps({"sessions": dict(keep, **{"codex:01empty": row})}))
+        feed = self.hook["EVENTS_FILE"]
+        ghost = dict(cid="codex:01", ts=101, workspace="/", status="DONE", task="")
+        legit = [dict(ghost, ts=100), dict(ghost, task="real"), dict(ghost, status="ERROR")]
+        feed.write_text("".join(json.dumps(item) + "\n" for item in [ghost] + legit))
+        for _ in range(2):
+            self.hook["sync_only"]()
+            self.assertEqual(self.visible(), keep)
+            self.assertEqual([json.loads(line) for line in feed.read_text().splitlines()], legit)
+            self.assertFalse(self.hook["HIDDEN_FILE"].exists())
+
+    def test_suggestion_stays_out_through_terminal_events_and_real_input_recovers(self):
+        self.emit("x", "SessionStart")
+        self.assertFalse(self.visible())
+        self.emit("x", "UserPromptSubmit", prompt=AUTO)
+        for event in ("PostToolUse", "Interrupt", "Stop", "SessionEnd"):
+            self.emit("x", event, error="ignored")
+        self.assertFalse(self.visible())
+        self.assertFalse(self.db.list_ai_sessions())
+        self.assertFalse(self.hook["EVENTS_FILE"].exists())
+        self.alert.assert_not_called()
+        self.emit("x", "UserPromptSubmit", prompt="解释一下 " + AUTO)
+        self.assertEqual(self.visible()["codex:x"]["status"], "RUNNING")
+        self.assertEqual(len(self.db.list_ai_sessions()), 1)
+
+    def test_real_unread_and_index_survive_suggestion_in_same_thread(self):
+        self.emit("x", "UserPromptSubmit", prompt="我的工作")
+        self.emit("x", "Stop")
+        prior = self.visible()
+        self.assertTrue(prior["codex:x"]["unread"])
+        self.emit("x", "UserPromptSubmit", prompt=AUTO)
+        self.emit("x", "SessionEnd")
+        self.assertEqual(self.visible(), prior)
+        self.assertEqual(self.db.list_ai_sessions()[0]["title"], "我的工作")
+
+    def test_child_in_same_project_and_late_metadata(self):
+        for cid in (PARENT, "child"):
+            self.emit(cid, "PreInvocation", "antigravity", cwd="/project", prompt="task")
+        self.children()
+        self.emit("child", "Stop", "antigravity", error="ignored")
+        self.assertEqual(list(self.visible()), [PARENT])
+        self.assertEqual([row["session_id"] for row in self.db.list_ai_sessions()], [PARENT])
+        self.alert.assert_not_called()
+
+    def test_worktree_fallback_and_regular_subagent_project(self):
+        path = self.agy / "worktrees" / PARENT / "subagent-Demo-self-b134f80a"
+        self.emit("generated", "PreInvocation", "antigravity", workspacePaths=[str(path)])
+        self.emit("generated", "Stop", "antigravity")
+        self.emit("normal", "PreInvocation", "antigravity", cwd="/work/subagent-Demo-self-b134f80a")
+        self.assertEqual(list(self.visible()), ["normal"])
+
+    def test_sync_cleans_old_rows_and_cannot_restore_children(self):
+        self.children()
+        self.state.parent.mkdir(exist_ok=True)
+        self.state.write_text(json.dumps({"sessions": {"codex:auto": {"task": AUTO}, "child": {},
+                                                      "codex:keep": {"unread": True}}}))
+        feed = self.hook["EVENTS_FILE"]
+        keep = {"cid": "codex:01", "task": "real"}
+        feed.write_text("".join(json.dumps(item) + "\n" for item in
+                                [keep, {"cid": "codex:01", "task": AUTO}, {"cid": "child"}]))
+        ls = {"conversations": [{"id": "child"}, {"id": PARENT}, {"id": "new", "parentConversationId": PARENT}]}
+        with patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS="localhost", ANTIGRAVITY_CSRF_TOKEN="fixture"), \
+             patch("urllib.request.urlopen") as request:
+            request.return_value.__enter__.return_value.read.return_value = json.dumps(ls).encode()
+            self.hook["sync_only"]()
+        self.assertEqual(json.loads(feed.read_text()), keep)
+        self.emit("new", "Stop", "antigravity")
+        self.emit("auto", "SessionEnd")
+        self.assertEqual(set(self.visible()), {"codex:keep", PARENT})
+        self.assertTrue(self.visible()["codex:keep"]["unread"])
+
+    def test_recap_globs_do_not_restore_internal_work(self):
+        self.children()
+        now = datetime.now().astimezone().isoformat()
+        day = now[:10]
+        for cid in ("child", PARENT):
+            path = self.agy / "brain" / cid / ".system_generated/logs/transcript.jsonl"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps(dict(created_at=now, type="USER_INPUT", content="work")))
+        self.assertEqual([s["id"] for s in self.recap["extract_antigravity_sessions"](day)], [PARENT[:8]])
+        self.db.record_ai_session("codex:auto", title=AUTO, source="codex")
+        self.assertFalse(self.db.list_ai_sessions())
+        folder = self.home / ".codex/sessions"
+        folder.mkdir(parents=True)
+        for kind in ("event_msg", "response_item"):
+            rows = []
+            for role, msg in [("user", AUTO), ("assistant", "hidden reply"), ("user", "real"), ("assistant", "answer")]:
+                data = (dict(type=role + "_message" if role == "user" else "agent_message", message=msg)
+                        if kind == "event_msg" else dict(type="message", role=role, content=msg))
+                rows.append(json.dumps(dict(timestamp=now, type=kind, payload=data)))
+            (folder / (kind + ".jsonl")).write_text("\n".join(rows))
+            (folder / (kind + "-auto.jsonl")).write_text("\n".join(rows[:2]))
+        result = self.recap["extract_codex_sessions"](day)
+        self.assertEqual(len(result), 2)
+        for session in result:
+            self.assertEqual([v[2] for v in session["events"]], ["real", "answer"])
