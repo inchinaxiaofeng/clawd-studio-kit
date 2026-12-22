@@ -28,6 +28,21 @@ MAX_EVENT_LINES = 200
 PRUNE_AFTER_SECONDS = 7 * 24 * 3600  # 7 days
 
 
+def island_running() -> bool:
+    """Query the current macOS login session. Keep notifications on lookup failure."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            ["/usr/bin/lsappinfo", "find", "bundleID=local.clawdstudio.float"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # lsappinfo also exits successfully with empty output when no app matches.
+    return result.returncode == 0 and result.stdout.strip().startswith(b"ASN:")
+
+
 def get_clawd_port() -> int:
     try:
         if CLAWD_RUNTIME_FILE.exists():
@@ -372,8 +387,9 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                         pass
 
                 if fully_idle and event == "Stop" and (
-                    (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS)
-                    or new_status == "ERROR"
+                    new_status == "ERROR"
+                    or (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS
+                        and not island_running())
                 ):
                     try:
                         ws_lbl = entry.get("workspace", ws)
