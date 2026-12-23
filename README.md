@@ -62,6 +62,7 @@ agy-board -w
 # 每日待办 CLI
 todo add "完成核心模块联调 18:00 P0"
 todo add "每日进度梳理与复盘 10:30" --daily
+todo capture --source codex --project Demo -- "核对测试环境配额"
 todo ls
 todo done 1
 todo open            # 打开今日 Markdown 日报
@@ -80,4 +81,4 @@ clawd-daily-recap --polish-only --open
 
 ## 可选扩展
 
-[本地待办收件箱](inbox/README.md) 支持审阅候选、跟进事项和按完成时间回顾。可选接入飞书文字与图片或导入历史候选。默认安装不启用扩展，也不会自动创建待办。
+[本地待办收件箱](inbox/README.md) 支持会话直接加入待办、审阅外部候选、跟进事项和按完成时间回顾。会话使用 `todo capture` 即可写入正式列表，无需飞书或原生扩展。安装器不自动修改客户端指令。

@@ -2,10 +2,13 @@
 """SQLite task & AI-session index store + protected Markdown daily report exporter."""
 
 from contextlib import closing, contextmanager
+import hashlib
+import json
 import os
 import re
 import sqlite3
 import subprocess
+import unicodedata
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
@@ -198,6 +201,49 @@ def add_task(title: str, priority: str = "P1", due_time: str = "", is_daily: boo
         conn.commit()
     export_daily_markdown()
     return int(task_id)
+
+
+def _task_name(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def capture_task(title: str, source: str, project: str, session: str = "",
+                 key: str = "", priority: str = "P1") -> dict:
+    """Record a session's explicit handoff. Do not rewrite a user's existing task."""
+    title, project = " ".join(title.split()), " ".join(project.split())
+    if not 1 <= len(title) <= 200 or not 1 <= len(project) <= 64:
+        raise ValueError("标题须为 1–200 字，项目名须为 1–64 字")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,31}", source) or priority not in PRIO_ORDER:
+        raise ValueError("来源或优先级无效")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_.:-]{0,128}", value) for value in (session, key)):
+        raise ValueError("会话 ID 和事项标识只支持字母、数字及 _ . : -，最多 128 字符")
+    source = source.lower()
+    name, scope = _task_name(title), _task_name(project)
+    # Without an explicit identity, limit replay protection to the current day.
+    identity = [source, scope, session or ("" if key else today_str()),
+                ["key", key] if key else ["title", name]]
+    token = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    with transaction() as conn:
+        # One writer checks both the original handoff and the current editable title.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS task_captures(
+            token TEXT PRIMARY KEY, task INTEGER NOT NULL UNIQUE, source TEXT NOT NULL,
+            project TEXT NOT NULL, session TEXT NOT NULL)""")
+        previous = conn.execute("""SELECT c.task, t.status FROM task_captures c
+            LEFT JOIN tasks t ON t.id=c.task WHERE c.token=?""", (token,)).fetchone()
+        if previous:
+            return dict(created=False, id=previous["task"], status=previous["status"] or "deleted")
+        for row in conn.execute("""SELECT t.id,t.title,c.project FROM tasks t
+                LEFT JOIN task_captures c ON c.task=t.id WHERE t.status='todo'"""):
+            if _task_name(row["title"]) == name and (
+                    not row["project"] or _task_name(row["project"]) == scope):
+                return dict(created=False, id=row["id"], status="todo")
+        tid = conn.execute("""INSERT INTO tasks(title,priority,status,task_date,created_at)
+                              VALUES(?,?,'todo',?,?)""",
+                           (title, priority, today_str(), now_iso())).lastrowid
+        conn.execute("INSERT INTO task_captures(token,task,source,project,session) VALUES(?,?,?,?,?)",
+                     (token, tid, source, project, session))
+        return dict(created=True, id=tid, status="todo")
 
 
 def list_today_tasks() -> list:

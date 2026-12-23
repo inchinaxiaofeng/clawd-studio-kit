@@ -2,6 +2,8 @@
 """Quick CLI for Clawd Studio Daily tasks (`todo`)."""
 
 import argparse
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -24,6 +26,14 @@ def main() -> None:
     p_add.add_argument("-d", "--due", default="", help="截止时间，如 18:00")
     p_add.add_argument("--daily", action="store_true", help="设为每日固定任务（次日自动重置）")
 
+    capture = sub.add_parser("capture", help="从会话加入一条正式待办并去重，返回 JSON")
+    capture.add_argument("title", help="用户需要跟进的具体事项")
+    capture.add_argument("--source", required=True, help="来源，例如 codex、agy")
+    capture.add_argument("--project", required=True, help="短项目名")
+    capture.add_argument("--session", help="来源会话 ID，Codex 默认读取 CODEX_THREAD_ID")
+    capture.add_argument("--key", default="", help="可选的稳定事项标识，重试时保持一致")
+    capture.add_argument("--prio", default="P1", choices=["P0", "P1", "P2"])
+
     sub.add_parser("ls", help="查看今日待办列表")
 
     p_done = sub.add_parser("done", help="勾选/取消完成指定 ID 的任务")
@@ -41,6 +51,17 @@ def main() -> None:
     sub.add_parser("recap", help="立即用 Codex 总结今日 AI 协作记录并写入日报")
 
     args = parser.parse_args()
+
+    if args.cmd == "capture":
+        session = args.session
+        if session is None:
+            session = os.getenv("CODEX_THREAD_ID", "") if args.source.lower() == "codex" else ""
+        try:
+            result = db.capture_task(args.title, args.source, args.project, session, args.key, args.prio)
+        except ValueError as exc:
+            parser.error(str(exc))
+        print(json.dumps(result))
+        return
 
     if args.cmd == "add":
         raw = " ".join(args.text)

@@ -159,6 +159,16 @@ def snapshot(db,feed,request):
              coalesce(l.origin,'') origin,coalesce(l.note,'') note,(f.task IS NOT NULL) following
             FROM tasks t LEFT JOIN desk_link l ON l.task=t.id LEFT JOIN desk_follow f ON f.task=t.id LEFT JOIN desk_urls u ON u.source=l.source
             ORDER BY t.priority,coalesce(nullif(l.due,''),'9999'),t.id DESC""")]
+        # Older and standalone Kit databases may not have received a session task yet.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_captures'").fetchone():
+            captures = {r['task']: r for r in db.execute(
+                "SELECT c.task,c.source,c.project,c.session FROM task_captures c JOIN tasks t ON t.id=c.task")}
+            for t in tasks:
+                capture = captures.get(t['id'])
+                if capture:
+                    label = {'codex':'Codex', 'agy':'AGY'}.get(capture['source'],capture['source'])
+                    t['project'] = label + ' · ' + capture['project']
+                    t['origin'] = label + (' · ' + capture['session'] if capture['session'] else '')
         done=[dict(r) for r in db.execute("""SELECT title,finished FROM desk_history
             UNION ALL SELECT title,completed_at FROM tasks WHERE completed_at<>'' AND status IN ('done','archived')
             ORDER BY finished DESC""")]
@@ -171,7 +181,7 @@ def snapshot(db,feed,request):
 
         if not t['due'] and t['due_time']:
             t['due']=(t['finished'][:10] or today())+' '+t['due_time']
-    return dict(items=pending,tasks=tasks,done=done,sync=feed.get('sync','飞书未接入'),date=today())
+    return dict(items=pending,tasks=tasks,done=done,sync=feed.get('sync','本地待办'),date=today())
 
 def links(t):
     if not t['url']:
