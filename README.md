@@ -77,3 +77,7 @@ clawd-daily-recap --polish-only --open
 ./uninstall.sh
 ```
 卸载仅移除脚本与定时任务，**不会删除**你的待办数据库（`~/.local/share/clawd-daily/tasks.db`）和已生成的日报文件。
+
+## 可选扩展
+
+[本地待办收件箱](inbox/README.md) 支持审阅候选、跟进事项和按完成时间回顾。可选接入飞书文字与图片或导入历史候选。默认安装不启用扩展，也不会自动创建待办。
