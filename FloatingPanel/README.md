@@ -12,3 +12,9 @@
 - 会话跟踪器通过 `local.clawdstudio.float` 判断宿主是否运行，避免重复的完成通知。宿主缺席时按套件原有规则通知。
 
 在 Clawd Studio Kit 仓库根目录运行 `python3 -B -m unittest discover -s tests`，可在隔离环境检查接口。原生窗口交互、会话定位及共享岛协议在 Glass Island 测试。
+
+## 日报中心
+
+- 原生面板可探测 `GET /api/reports`，成功时返回 `today` 和按日期倒序的 `reports` 数组，空数组也表示可用。打开同源 `/reports/`，旧版 HUD 不支持时回退本地文件。
+- `GET /api/reports?q=关键词` 检索本机日报。`GET /api/reports/YYYY-MM-DD` 读取某天的概览和工作记录。仅索引日报目录里的有效日期常规文件，HTML 和 Markdown 分别可选。
+- 网页发起 `POST /api/recap` 或 `POST /api/polish` 时可传 `{"autoOpen":false}`，通过 `GET /api/report-status` 跟踪任务，避免自动打开第二个窗口。原有调用方的行为保持不变。

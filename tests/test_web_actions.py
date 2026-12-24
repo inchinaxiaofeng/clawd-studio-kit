@@ -94,8 +94,8 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         path.write_text(json.dumps(dict(timestamp=datetime.now().astimezone().isoformat(),
                                         type="event_msg", payload=dict(type="user_message", message="fixture-session"))) + "\n")
 
-    def post(self, path, status=200):
-        request = Request(self.url + "/api/" + path, data=b"{}", headers={"Origin":self.url})
+    def post(self, path, status=200, body=b"{}"):
+        request = Request(self.url + "/api/" + path, data=body, headers={"Origin":self.url})
         try:
             resp = urlopen(request, timeout=10)
         except HTTPError as exc:
@@ -125,6 +125,14 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         self.assertTrue(self.html.with_suffix(".md").exists())
         self.post("open-html")
         self.assertTrue((self.root / "opened").exists())
+
+    def test_in_page_generation(self):
+        self.add_session()
+        for action in ("recap", "polish"):
+            self.post(action, body=b'{"autoOpen": false}')
+            self.assertFalse((self.root / "opened").exists())
+            with urlopen(self.url + "/api/reports", timeout=3) as response:
+                self.assertEqual(json.load(response)["reports"][0]["day"], self.db.today_str())
 
     def test_polish(self):
         self.post("polish", 409)

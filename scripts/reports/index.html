@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>日报中心 · Clawd Studio</title>
+<link rel="stylesheet" href="/reports/style.css">
+<script defer src="/reports/app.js"></script>
+</head>
+<body>
+<aside id="archive">
+  <header><svg width="34" height="31" viewBox="0 0 34 31" aria-hidden="true"><path fill="currentColor" d="M5 4h24v6h4v9h-4v3h-2v6h-3v-6h-4v6h-3v-6h-4v6h-3v-6H7v6H4v-9H1v-9h4z"/><path d="M10 10h3v5h-3zm12 0h3v5h-3z" fill="#452a20"/></svg> Clawd Studio</header>
+  <label class="search"><span data-icon="search"></span><input id="q" type="search" autocomplete="off" maxlength="160" placeholder="搜索全部日报" aria-label="搜索全部日报"><kbd>/</kbd></label>
+  <div id="calendar"></div>
+  <div id="count"></div>
+  <nav id="history" aria-label="日报归档"></nav>
+  <a href="/" id="hud"><span data-icon="grid"></span>会话与待办<span data-icon="arrow"></span></a>
+</aside>
+<div id="workspace">
+  <div class="bar">
+    <button data-act="menu" title="展开或收起归档" aria-label="展开或收起归档"><span data-icon="panel"></span></button>
+    <b>日报中心</b><span class="crumb" id="breadcrumb"></span>
+    <div class="tools">
+      <button data-act="reload" title="刷新" aria-label="刷新"><span data-icon="reload"></span></button>
+      <button data-act="print" title="打印当前视图或保存 PDF" aria-label="打印"><span data-icon="print"></span></button>
+      <button id="generate" class="primary" data-act="actions" aria-expanded="false"><span data-icon="spark"></span>今日日报<span data-icon="down"></span></button>
+      <div id="actions" hidden>
+        <button data-act="recap">Codex 总结今日</button>
+        <button data-act="polish">AGY 润色与检索</button>
+      </div>
+    </div>
+  </div>
+  <div id="notice" role="status" hidden></div>
+  <main id="report" aria-live="polite">正在读取本机日报…</main>
+</div>
+</body>
+</html>
