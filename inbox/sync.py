@@ -77,13 +77,14 @@ def dump(name,obj):
         json.dump(obj,f,ensure_ascii=False)
     os.replace(f.name,ROOT/name)
 
-def call(*args):
-    p=subprocess.run([CLI,*args],capture_output=True,timeout=100,encoding='utf8',
+def call(*args, cli=None, timeout=100):
+    p=subprocess.run([cli or CLI,*args],capture_output=True,timeout=timeout,encoding='utf8',
+                     stdin=subprocess.DEVNULL,
                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if p.returncode:
         raise RuntimeError('飞书读取失败，请检查 CLI 授权、权限或网络')
     doc=json.loads(p.stdout)
-    if doc.get('ok') is False:
+    if doc.get('ok') is False or doc.get('code',0) != 0 or (args[0] == 'api' and doc.get('identity','user') != 'user'):
         raise RuntimeError('飞书返回错误')
     return doc.get('data',doc)
 
@@ -113,6 +114,90 @@ def search(kind,start,end,*,chat_id=None):
 
 def digest(s):
     return hashlib.sha256(s.encode()).hexdigest()[:24]
+
+
+def _original_binding(source, version, link):
+    config = preferences(PREFS)
+    if not config['feishu_enabled']:
+        raise PermissionError('disabled')
+    state = json.loads((ROOT / 'state.json').read_text(encoding='utf-8'))
+    key = source.partition('.')[0]
+    row = state['items'].get(source, {})
+    index = state['index'].get(key, {})
+    if (key in state['pending'] or row.get('withdrawn') or row.get('source') != source
+            or row.get('version') != version or index.get('version') != version
+            or row.get('link') != link or index.get('link') != link):
+        raise ValueError('stale candidate')
+    if index.get('project_chat') and index['project_chat'] not in config['project_chats']:
+        raise PermissionError('project no longer selected')
+    return config['lark_cli'], state['account'], index
+
+
+def _original_text(message, version):
+    """Render only text nodes. Never follow a link or load a media resource."""
+    body = json.loads(message['body']['content'])
+    mentions = {m['key']: '@' + m['name'] for m in message.get('mentions', [])
+                if isinstance(m.get('key'), str) and isinstance(m.get('name'), str)}
+    if message['msg_type'] == 'text':
+        text = body['text']
+        # Raw OpenAPI substitutes @_user_N, whereas the search shortcut
+        # formats mentions. Only plain message hashes are directly comparable.
+        if not mentions and digest(text) != version:
+            raise ValueError('changed message')
+    elif message['msg_type'] == 'post':
+        lines = [body.get('title', '')]
+        for paragraph in body['content']:
+            parts = []
+            for node in paragraph:
+                if node.get('tag') in ('text', 'a', 'md', 'code_block'):
+                    parts.append(node.get('text', ''))
+                elif node.get('tag') == 'at':
+                    parts.append(node.get('user_id', ''))
+            lines.append(''.join(parts))
+        text = '\n'.join(lines).strip()
+    else:
+        raise ValueError('not text')
+    text = re.sub(r'@_user_\d+', lambda m: mentions.get(m[0], '@成员'), text)
+    if not text.strip():
+        raise ValueError('empty message')
+    return text if len(text) <= 3400 else text[:3399] + '…'
+
+
+def read_original(source, version, link):
+    """An explicit local request for one approved source. Never persist its contents."""
+    if not re.fullmatch(r'om_[a-zA-Z0-9_-]{1,120}(?:\.[1-9][0-9]?)?', source):
+        raise ValueError('invalid message')
+    key = source.partition('.')[0]
+    binding = _original_binding(source, version, link)
+    cli, account, index = binding
+    cli = shutil.which(cli) or cli
+
+    def checked_user():
+        status = call('auth', 'status', '--json', cli=cli, timeout=3)
+        user = status['identities']['user']['openId']
+        if not user or digest(user) != account:
+            raise PermissionError('account changed')
+        return user
+
+    me = checked_user()
+    # +messages-mget expands thread replies automatically. The single-message
+    # endpoint returns just this ID for the text/post sources we accept.
+    response = call('api', 'GET', '/open-apis/im/v1/messages/' + key, '--as', 'user',
+                    '--format', 'json', cli=cli, timeout=6)
+    items = response.get('data', response)['items']
+    if len(items) != 1:
+        raise ValueError('unavailable')
+    msg = items[0]
+    if (msg.get('message_id') != key or msg.get('deleted') or msg['sender'].get('id') == me
+            or msg['sender'].get('sender_type') != 'user'
+            or (index.get('context') and digest(msg['chat_id']) != index['context'])
+            or (index.get('project_chat') and msg['chat_id'] != index['project_chat'])):
+        raise ValueError('message mismatch')
+    text = _original_text(msg, version)
+    if checked_user() != me or _original_binding(source, version, link) != binding:
+        raise ValueError('source changed')
+    return text, index['origin'][:200]
+
 
 def ingest(state,m,me,now,*,project_chat=None):
     key=m['message_id']

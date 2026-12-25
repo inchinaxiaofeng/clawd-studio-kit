@@ -1,5 +1,6 @@
 """Local widget bridge. Only explicit button actions may change tasks."""
 import datetime as dt
+from contextlib import closing
 import html
 import json
 import os
@@ -168,8 +169,21 @@ def hud_candidates(db, action='read', source='', version=''):
             if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
                 raise ValueError('stale feed')
             return []
-    fields = ('source', 'version', 'title', 'level', 'project', 'due', 'note', 'previous')
+    fields = ('source', 'version', 'title', 'level', 'project', 'due', 'note', 'previous', 'url')
     return [{key: row[key] for key in fields} for row in rows]
+
+
+def pending_source(source, version):
+    """Recheck a delivered card without initializing the DB or recording a decision."""
+    feed = json.loads(INCOMING.read_text(encoding='utf-8'))
+    items = [item for item in feed['items'] if isinstance(item, dict) and item.get('source') == source]
+    with closing(sqlite3.connect((BASE / 'tasks.db').as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        rows = queue(db, {'items': items})
+    if not rows or rows[0]['closed'] or rows[0]['version'] != version or not source.startswith('om_'):
+        raise ValueError('stale candidate')
+    return rows[0]['url']
 
 
 def snapshot(db,feed,request):

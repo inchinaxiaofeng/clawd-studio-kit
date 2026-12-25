@@ -9,10 +9,12 @@ import argparse
 import importlib.util
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -31,22 +33,38 @@ LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 DEFAULT_PORT = 23338
 
 
-def load_desk():
+def load_inbox_module(name, function):
     # Source checkout and Windows installation. Older installations may have
     # no local inbox at all. Avoid importing an unrelated "desk" module.
     here = Path(__file__).resolve().parent
-    path = here / "inbox/desk.py"
+    path = here / "inbox" / (name + ".py")
     if not path.is_file() and (here.parent / "windows.py").is_file():
-        path = here.parent / "inbox/desk.py"
+        path = here.parent / "inbox" / (name + ".py")
     if path.is_file():
-        spec = importlib.util.spec_from_file_location("clawd_inbox_desk", path)
+        spec = importlib.util.spec_from_file_location("clawd_inbox_" + name, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        if hasattr(module, "hud_candidates"):
+        if hasattr(module, function):
             return module
 
 
-DESK = load_desk()
+DESK = load_inbox_module("desk", "hud_candidates")
+INBOX_SYNC = load_inbox_module("sync", "read_original")
+READ_KEY_FILE = Path.home() / ".config/clawd-studio/inbox-read.key"
+
+
+def new_read_key():
+    # Rotate on server start. The native client reads the file in its own
+    # Windows profile. No browser endpoint returns this capability.
+    READ_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_hex(32)
+    with tempfile.NamedTemporaryFile(dir=READ_KEY_FILE.parent, delete=False) as temp:
+        temp.write(key.encode("ascii"))
+    try:
+        os.replace(temp.name, READ_KEY_FILE)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+    return key
 
 
 def load_inbox():
@@ -60,9 +78,35 @@ def load_inbox():
     return []
 
 
+def valid_reference(body):
+    return (isinstance(body, dict) and set(body) == {"source", "version"}
+            and all(isinstance(s, str) and 0 < len(s) <= 128 for s in body.values()))
+
+
+def original_message(body):
+    if not valid_reference(body):
+        return 400, {"ok": False, "message": "候选参数有误。"}
+    try:
+        source, version = body["source"], body["version"]
+        link = DESK.pending_source(source, version)
+        text, origin = INBOX_SYNC.read_original(source, version, link)
+        # A user can accept or ignore the card while the CLI is in flight.
+        if DESK.pending_source(source, version) != link:
+            raise ValueError("changed")
+        return 200, {"ok": True, "text": text, "origin": origin}
+    except PermissionError:
+        return 403, {"ok": False, "message": "请检查收件箱设置和当前飞书账号。"}
+    except (FileNotFoundError, ValueError):
+        return 409, {"ok": False, "message": "候选或原文已变化，请刷新后查看。"}
+    except subprocess.TimeoutExpired:
+        return 504, {"ok": False, "message": "读取超时，请打开飞书原文。"}
+    except Exception:
+        # Never echo subprocess diagnostics, returned text, or account details.
+        return 503, {"ok": False, "message": "原文暂不可用，请打开飞书查看。"}
+
+
 def decide_inbox(action, body):
-    if (not isinstance(body, dict) or set(body) != {"source", "version"}
-            or not all(isinstance(s, str) and 0 < len(s) <= 128 for s in body.values())):
+    if not valid_reference(body):
         return 400, "候选参数有误。"
     if not DESK:
         return 503, "未安装本地收件箱。"
@@ -638,6 +682,7 @@ setInterval(refresh, 1000);
 class HUDServer(ThreadingHTTPServer):
     # SO_REUSEADDR lets two processes listen on the same address on Windows.
     allow_reuse_address = sys.platform != "win32"
+    inbox_key = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -706,13 +751,24 @@ class Handler(BaseHTTPRequestHandler):
         # Consume the body before replying. Unread bytes can reset a Windows
         # socket on close and hide even a correctly generated 403 response.
         body = self._read_json()
-        inbox = path in ("/api/inbox/accept", "/api/inbox/ignore")
+        original = path == "/api/inbox/original"
+        inbox = original or path in ("/api/inbox/accept", "/api/inbox/ignore")
         if not self._local_client(inbox=inbox):
             self._send_json({"ok": False, "message": "请从本机面板操作。"}, 403)
             return
         if inbox:
             if self.headers.get_content_type() != "application/json":
                 self._send_json({"ok": False, "message": "需要 JSON 请求。"}, 415)
+                return
+            if original:
+                key = getattr(self.server, "inbox_key", None)
+                supplied = self.headers.get("X-Clawd-Inbox-Key", "")
+                if (self.client_address[0] != "127.0.0.1" or not key or not supplied.isascii()
+                        or not secrets.compare_digest(key, supplied)):
+                    self._send_json({"ok": False, "message": "请从本机灵动岛查看。"}, 403)
+                    return
+                code, payload = original_message(body)
+                self._send_json(payload, code)
                 return
             code, message = decide_inbox(path.rsplit("/", 1)[-1], body)
             self._send_json({"ok": code == 200, "message": message}, code)
@@ -808,6 +864,11 @@ def main():
     args = parser.parse_args()
 
     srv = HUDServer(("127.0.0.1", args.port), Handler)
+    if sys.platform == "win32" and srv.server_port == DEFAULT_PORT and DESK and INBOX_SYNC:
+        try:
+            srv.inbox_key = new_read_key()
+        except OSError:
+            pass  # No key means no original-message access. The rest still works.
     if sys.platform == "win32" and args.managed:
         from clawd_windows import monitor_hud
         monitor_hud(srv)

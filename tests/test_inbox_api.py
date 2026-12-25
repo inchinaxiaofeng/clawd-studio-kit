@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -39,6 +40,7 @@ class InboxAPI(unittest.TestCase):
         self.ref = dict(source=self.item["source"], version=self.item["version"])
         server = self.hud["HUDServer"](("127.0.0.1", 0), self.hud["Handler"])
         self.url = f"http://127.0.0.1:{server.server_port}/api/"
+        self.server = server
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .04}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -73,7 +75,8 @@ class InboxAPI(unittest.TestCase):
         result = self.request()
         self.assertFalse(result["todos"])
         self.assertEqual(result["inbox"], [dict(self.ref, title="提交月报", level="P0",
-                                              project="示例", due=self.item["due"], note="确认数字", previous="")])
+                                              project="示例", due=self.item["due"], note="确认数字", previous="",
+                                              url=self.item["link"])])
         for headers in ({"Host": "example.org"}, {"Origin": "https://elsewhere.invalid"},
                         {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
             self.assertNotIn("inbox", self.request(**headers))
@@ -155,5 +158,118 @@ class InboxAPI(unittest.TestCase):
         with patch.dict(sys.modules, clawd_daily_db=self.db):
             self.assertIsNone(runpy.run_path(str(dest / "agy-hud-web"))["DESK"])
             shutil.copy(ROOT / "inbox/desk.py", dest / "inbox")
-            installed = runpy.run_path(str(dest / "agy-hud-web"))["DESK"]
-        self.assertTrue(callable(installed.hud_candidates))
+            shutil.copy(ROOT / "inbox/sync.py", dest / "inbox")
+            installed = runpy.run_path(str(dest / "agy-hud-web"))
+        self.assertTrue(callable(installed["DESK"].hud_candidates))
+        self.assertTrue(callable(installed["INBOX_SYNC"].read_original))
+
+    def prepare_original(self):
+        helper = self.hud["INBOX_SYNC"]
+        self.assertTrue(helper.PREFS.is_relative_to(self.home))
+        self.assertTrue(helper.ROOT.is_relative_to(self.home))
+        self.assertTrue(self.hud["READ_KEY_FILE"].is_relative_to(self.home))
+        key = self.server.inbox_key = self.hud["new_read_key"]()
+        self.assertRegex(key, "^[a-f0-9]{64}$")
+        self.assertEqual(self.hud["READ_KEY_FILE"].read_text(encoding="ascii"), key)
+        self.headers = {"X-Clawd-Inbox-Key": key}
+        self.raw = "原文示例，仅供本次查看"
+        self.item["version"] = self.ref["version"] = helper.digest(self.raw)
+        self.publish(self.item)
+        helper.ROOT.mkdir()
+        self.config = helper.PREFS
+        self.config.write_text(json.dumps(dict(feishu_enabled=True, lark_cli="fake-cli.exe")))
+        self.state_path = helper.ROOT / "state.json"
+        self.local_state = dict(account=helper.digest("ou_me"), items={self.item["source"]: self.item},
+                                pending={}, index={"om_case": dict(version=self.ref["version"],
+                                origin=self.item["origin"], link=self.item["link"], context=helper.digest("oc_demo"))})
+        self.state_path.write_text(json.dumps(self.local_state))
+        self.auth = dict(identities=dict(user=dict(openId="ou_me")))
+        self.message = dict(message_id="om_case", chat_id="oc_demo", msg_type="text",
+                            sender=dict(id="ou_sender", sender_type="user"),
+                            body={"content": json.dumps({"text": self.raw})})
+        self.calls = []
+        fake = patch.object(helper.subprocess, "run", side_effect=self.fake_cli)
+        fake.start()
+        self.addCleanup(fake.stop)
+        result = self.request()
+        self.assertNotIn(key, str(result))
+        self.assertNotIn(self.raw, str(result))
+        self.assertNotIn(self.item["origin"], str(result))
+        self.assertEqual(len(result["inbox"]), 1)
+
+    def fake_cli(self, cmd, **kw):
+        self.calls.append(cmd[1:])
+        self.assertEqual(cmd[0], "fake-cli.exe")
+        self.assertLessEqual(kw["timeout"], 6)
+        if cmd[1:] == ["auth", "status", "--json"]:
+            reply = self.auth
+        else:
+            self.assertEqual(cmd[1:], ["api", "GET", "/open-apis/im/v1/messages/om_case",
+                                       "--as", "user", "--format", "json"])
+            reply = dict(code=0, data=dict(items=[self.message]))
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(reply))
+
+    def test_original_reads_only_selected_id_without_persisting_content(self):
+        self.prepare_original()
+        before = self.state_path.read_bytes(), self.feed.read_bytes()
+        self.assertEqual(self.request("original", **self.headers),
+                         {"ok": True, "text": self.raw, "origin": self.item["origin"]})
+        self.assertEqual([c[0] for c in self.calls], ["auth", "api", "auth"])
+        self.assertEqual(before, (self.state_path.read_bytes(), self.feed.read_bytes()))
+        self.assertFalse(self.request()["todos"])
+        self.assertEqual(len(self.request()["inbox"]), 1)
+        self.message.update(msg_type="post", mentions=[{"key": "@_user_1", "name": "同事"}], body={
+            "content": json.dumps(dict(title="主题", content=[[dict(tag="at", user_id="@_user_1"),
+                         dict(tag="text", text=" 复核"), dict(tag="img", image_key="img_secret")]]))})
+        self.assertEqual(self.request("original", **self.headers)["text"], "主题\n@同事 复核")
+        self.assertEqual(len(self.calls), 6)
+        self.request("ignore")
+        self.request("original", status=409, **self.headers)
+        self.assertEqual(len(self.calls), 6)
+
+    def test_original_rejects_cross_site_keyless_and_unapproved_requests(self):
+        self.prepare_original()
+        for method in ("GET", "HEAD"):
+            req = Request(self.url + "inbox/original", method=method, headers=self.headers)
+            with self.assertRaises(HTTPError) as caught:
+                build_opener(ProxyHandler({})).open(req, timeout=3)
+            with caught.exception as response:
+                self.assertIn(response.code, (404, 405, 501))
+                self.assertNotIn(self.raw.encode(), response.read())
+        self.request("original", status=403)
+        self.request("original", status=403, **{"X-Clawd-Inbox-Key": "0"*64})
+        for headers in ({"Host": "example.org"}, {"Origin": "https://elsewhere.invalid"},
+                        {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+            self.request("original", status=403, **self.headers, **headers)
+        self.request("original", status=415, **self.headers, **{"Content-Type": "text/plain"})
+        self.request("original", dict(self.ref, id="om_other"), 400, **self.headers)
+        self.request("original", dict(self.ref, version="f"*24), 409, **self.headers)
+        self.request("original", dict(self.ref, source="om_case,om_other"), 409, **self.headers)
+        self.local_state["index"]["om_case"]["project_chat"] = "oc_removed"
+        self.state_path.write_text(json.dumps(self.local_state))
+        self.request("original", status=403, **self.headers)
+        self.config.write_text("{}")
+        self.request("original", status=403, **self.headers)
+        self.assertEqual(self.calls, [])
+
+    def test_original_checks_identity_revision_and_last_moment_decision(self):
+        self.prepare_original()
+        with patch.object(self, "auth", dict(identities=dict(user=dict(openId="ou_else")))):
+            self.request("original", status=403, **self.headers)
+        self.assertEqual(self.calls, [["auth", "status", "--json"]])
+        for fields in (dict(deleted=True), dict(message_id="om_other"), dict(chat_id="oc_else"),
+                       dict(msg_type="file"), dict(body={"content": json.dumps({"text": "changed"})})):
+            with patch.dict(self.message, fields):
+                response = self.request("original", status=409, **self.headers)
+                self.assertNotIn(self.raw, str(response))
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("test", 3)):
+            self.request("original", status=504, **self.headers)
+
+        def accept_during_read(cmd, **kwargs):
+            answer = self.fake_cli(cmd, **kwargs)
+            if cmd[1] == "api":
+                self.request("accept")
+            return answer
+
+        with patch("subprocess.run", side_effect=accept_during_read):
+            self.request("original", status=409, **self.headers)

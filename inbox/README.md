@@ -4,7 +4,7 @@
 
 ## Windows 飞书待确认收件箱
 
-安装最新的 Windows Kit 和 [Clawd Island 1.1](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows) 后，可用本机已登录的 `lark-cli` 和 Codex CLI 整理待办。需用户身份的 `search:message` 以及对应私聊、群聊的消息读取权限。先核对当前飞书账号。启用会将符合范围的文字交给当前 Codex 账号整理，消耗该账号的额度。
+安装最新的 Windows Kit 和 [Clawd Island 1.2](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows) 后，可用本机已登录的 `lark-cli` 和 Codex CLI 整理待办。需用户身份的 `search:message` 以及对应私聊、群聊的消息读取权限。先核对当前飞书账号。启用会将符合范围的文字交给当前 Codex 账号整理，消耗该账号的额度。
 
 ```powershell
 clawd-inbox enable --watch
@@ -15,6 +15,7 @@ clawd-inbox status
 - `enable --watch` 为当前用户创建独立 Windows 计划任务。登录且电脑唤醒时每分钟查询群里直接 @ 你的消息，默认每小时额外检查收到的私聊。新配置首次回看 24 小时。飞书搜索索引、网络和模型响应可能造成额外延迟。只运行 `enable` 则改为手动模式。
 - `run` 立即同步并整理。只处理用户发来的文字及富文本中的文字，过滤自己、机器人和全员通知，不下载图片或附件。新内容分批交给临时只读 Codex 会话，不自动回复或派发。没有新内容不会调用模型。索引、候选和未处理完的正文暂存在 `~/.local/share/clawd-daily/inbox`，成功审阅后移除对应正文。
 - 在灵动岛「待办」中检查蓝色候选，点「加入待办」或「更新待办」才写入正式列表及日报。点「忽略」只记录本地处理状态。候选变化时需要按新版本确认。
+- 单击卡片可定位到飞书原消息。点眼睛图标可在岛内按需查看发送人、时间和原文，最多显示 3400 个字符。预览使用同一飞书账号读取对应的单条消息，不调用模型，不下载附件，不把预览正文写入文件或常规面板状态。预览需要本机服务和灵动岛都已更新。请勿分享服务启动时生成的 `~/.config/clawd-studio/inbox-read.key`。
 - `status` 只显示开关和处理状态，`pending` 为等待 AI 整理的消息数，`skipped_links` 为本轮缺少可用来源链接的条数。读取失败延后 5 分钟重试。模型处理失败只延后该批消息 15 分钟，下一轮仍优先处理新的直接提及。运行 `clawd-inbox disable` 停用并移除自动检查，保留已有待办和本地记录。17:00 日报计划独立运行。
 
 该模式与下文的固定对话整理共用本地收件箱，请选择其中一种。Windows 自动模式只处理文字，不会主动开启图片权限。
