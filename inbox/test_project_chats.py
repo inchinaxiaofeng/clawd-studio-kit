@@ -112,6 +112,62 @@ class ProjectChats(unittest.TestCase):
         self.collect(12)
         self.assertFalse(self.state["pending"])
 
+    def test_broadcasts_require_opt_in_and_selected_chat_even_in_fast_search(self):
+        notices = [
+            self.row("all", mentions=[{"id": "all"}]),
+            self.row("nested", mentions=[{"id": {"open_id": "all"}}]),
+            self.row("key", mentions=[{"key": "@_all"}]),
+            self.row("everyone", content="@所有人 请回复"),
+            self.row("team", content="@全员 请确认"),
+            self.row("token", content="通知 @_all请回复"),
+            self.row("en", content="@all please review"),
+            self.row("markup", msg_type="post", content='<at user_id="all"></at> 请反馈'),
+        ]
+        self.messages["group"] = notices
+        self.collect()
+        self.assertFalse(self.state["pending"])
+        self.config["include_all_mentions"] = True
+        self.messages["group"] = notices + [
+            self.row("outside", "oc_other", mentions=[{"id": "all"}]),
+            self.row("missing", None, content="@全员 复核"),
+            self.row("someone", mentions=[{"id": "ou_other"}]),
+            self.row("file", msg_type="file", content="@所有人"),
+            self.row("bot", sender={"id": "ou_app", "sender_type": "app"}, content="@全员"),
+            self.row("self", sender={"id": "ou_me"}, content="@全员"),
+        ]
+        self.collect(1, fast=True)
+        waiting = self.state["pending"]
+        self.assertEqual(set(waiting), {m["message_id"] for m in notices})
+        for item in waiting.values():
+            self.assertEqual(item["project_chat"], "oc_test")
+            self.assertTrue(item["broadcast"])
+            self.assertNotIn("mention", item)
+        self.messages["oc_test"] = notices
+        self.collect(6)
+        sync.submit(self.state, [dict(id=k, version=r["version"], tasks=[]) for k, r in waiting.items()])
+        self.collect(12)
+        self.assertFalse(self.state["pending"])
+
+    def test_project_broadcast_is_not_promoted_by_direct_scan(self):
+        self.config["include_all_mentions"] = True
+        notice = self.row("work", mentions=[{"id": "all"}])
+        self.messages["oc_test"] = [notice]
+        self.collect()
+        self.messages["group"] = [dict(notice, mentions=[])]
+        self.collect(1, fast=True)
+        waiting = self.state["pending"]["om_work"]
+        self.assertTrue(waiting["broadcast"])
+        self.assertNotIn("mention", waiting)
+        self.assertEqual(waiting["project_chat"], "oc_test")
+        sync.submit(self.state, [dict(id="om_work", version=waiting["version"], tasks=[dict(title="核对交付")])])
+        self.assertEqual(self.state["items"]["om_work"]["project"], "Example")
+        self.messages["group"] = []
+        self.messages["oc_test"] = [dict(notice, mentions=[{"id": "ou_other"}], content="交给其他人")]
+        self.collect(6)
+        self.assertFalse(self.state["pending"])
+        self.assertTrue(self.state["items"]["om_work"]["withdrawn"])
+        self.assertNotIn("交给其他人", str(self.state))
+
     def test_fast_pass_does_not_advance_private_or_project_early(self):
         self.collect()
         previous = self.state["last"]

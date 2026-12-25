@@ -44,7 +44,8 @@ def configure_stdio():
 def preferences(path):
     defaults = dict(lark_cli='lark-cli', first_days=3, feishu_enabled=False,
                     feishu_images=False, history_page='', project_chats={},
-                    private_minutes=60, project_minutes=5)
+                    private_minutes=60, project_minutes=5, include_all_mentions=False,
+                    context_minutes=0, work_focus='', shared_projects={})
     values = json.loads(path.read_text(encoding='utf-8-sig')) if path and path.exists() else {}
     if not isinstance(values, dict) or any(k not in defaults or type(v) is not type(defaults[k])
                                            for k, v in values.items()):
@@ -54,6 +55,13 @@ def preferences(path):
         raise ValueError('首次回看天数范围为 1–30')
     if not all(1 <= config[key] <= 1440 for key in ('private_minutes','project_minutes')):
         raise ValueError('检查间隔需在 1–1440 分钟内')
+    if not 0 <= config['context_minutes'] <= 180:
+        raise ValueError('上下文时长需在 0–180 分钟内')
+    if len(config['work_focus'])>500 or not all(c.isprintable() for c in config['work_focus']):
+        raise ValueError('工作范围应为不超过 500 字的单行说明')
+    for chat,group in config['shared_projects'].items():
+        if chat not in config['project_chats'] or not isinstance(group,str) or not re.fullmatch(r'[\w-]{1,32}',group):
+            raise ValueError('仅可为已选项目群配置合并范围')
     for chat_id, label in config['project_chats'].items():
         if not re.fullmatch(r'oc_[\w-]{1,128}',chat_id,re.ASCII) or not isinstance(label,str) or not (
                 label.isprintable() and 1 <= len(label.strip()) <= 45):
@@ -199,7 +207,7 @@ def read_original(source, version, link):
     return text, index['origin'][:200]
 
 
-def ingest(state,m,me,now,*,project_chat=None):
+def ingest(state,m,me,now,*,project_chat=None,broadcast=False):
     key=m['message_id']
     if not re.fullmatch('om_[A-Za-z0-9_-]+',key):
         return
@@ -212,15 +220,21 @@ def ingest(state,m,me,now,*,project_chat=None):
     body='[原消息已撤回]' if m.get('deleted') else m.get('content','')
     if not isinstance(body,str) or not body.strip():
         return
-    if m.get('chat_type')=='group' and not old and re.search(r'@_all\b|@所有人|@全员|<at\s+user_id=["\x27]all',body):
+    if m.get('chat_type')=='group' and not old and not broadcast and re.search(r'@_all\b|@所有人|@全员|<at\s+user_id=["\x27]all',body):
         return
     version=digest(body)
     if old.get('version')==version:
-        if not project_chat and m.get('chat_type')=='group' and key in state['pending']:
+        pending=state['pending'].get(key)
+        if broadcast and pending:
+            # Search results for one ID can differ in the mentions metadata.
+            pending.pop('mention',None)
+            pending.update(project_chat=project_chat,broadcast=True)
+            old['project_chat']=project_chat
+        elif not project_chat and m.get('chat_type')=='group' and pending and not pending.get('broadcast'):
             # The direct-mention search may have indexed this message later.
             old.pop('project_chat',None)
-            state['pending'][key].pop('project_chat',None)
-            state['pending'][key]['mention']=True
+            pending.pop('project_chat',None)
+            pending['mention']=True
         return
     link=m.get('message_app_link','') or old.get('link','')
     if not LINK.fullmatch(link):
@@ -233,21 +247,45 @@ def ingest(state,m,me,now,*,project_chat=None):
     state['index'][key]=dict(version=version,origin=origin,link=link,seen=now.timestamp())
     state['pending'][key]=dict(text=body[:3400],edited=bool(old) or bool(m.get('updated')),
                                version=version,origin=origin,image_count=len(image_keys(body)))
+    if CONFIG.get('context_minutes') and sender.get('id'):
+        state['pending'][key]['author']=digest(sender['id'])
     if m.get('chat_id'):
         state['index'][key]['context']=digest(m['chat_id'])
         state['pending'][key]['context']=state['index'][key]['context']
     if project_chat:
         state['pending'][key]['project_chat']=project_chat
         state['index'][key]['project_chat']=project_chat
+        if broadcast:
+            state['pending'][key]['broadcast']=True
     elif m.get('chat_type')=='group':
         state['pending'][key]['mention']=True
+
+
+def _retire_changed(state, message):
+    # Never submit the replacement text outside the allowed scope. Withdrawing
+    # its stale suggestion leaves accepted tasks in the user's board untouched.
+    key=message.get('message_id')
+    old=state['index'].get(key)
+    if not old:
+        return
+    text=message.get('content')
+    if message.get('deleted') or (isinstance(text,str) and text and digest(text)!=old.get('version')):
+        state['pending'].pop(key,None)
+        state.get('review_retry',{}).pop(key,None)
+        old.pop('version',None)
+        for source,item in state['items'].items():
+            if source.partition('.')[0]==key:
+                item['withdrawn']=True
 
 
 def ingest_text(state, message, me, now, *, project_chat=None):
     if project_chat is not None and (project_chat not in CONFIG['project_chats'] or
             message.get('chat_type')!='group' or message.get('chat_id')!=project_chat):
         return
-    if not eligible_text(message, me):
+    # A reply to a named colleague can also contain a separate team request.
+    team_request=project_chat and collective_request(message)
+    if not eligible_text(message, me) and not team_request:
+        _retire_changed(state,message)
         return
     old=state['index'].get(message['message_id'],{})
     link=message.get('message_app_link')
@@ -255,26 +293,46 @@ def ingest_text(state, message, me, now, *, project_chat=None):
         # A missing deep link must not roll back unrelated mentions on this page.
         state['skipped_links']=state.get('skipped_links',0)+1
         return
-    if project_chat and me in mention_ids(message):
+    broadcast=is_broadcast(message)
+    if broadcast:
+        # --is-at-me can also yield @all. Apply the same project boundary
+        # regardless of whether the mention or project scan got here first.
+        project_chat=message['chat_id']
+    elif project_chat and me in mention_ids(message):
         project_chat=None
-    ingest(state,message,me,now,project_chat=project_chat)
+    ingest(state,message,me,now,project_chat=project_chat,broadcast=broadcast)
 
 
 def mention_ids(message):
-    ids=[m.get('id') for m in message.get('mentions') or [] if isinstance(m,dict)]
-    return [v.get('open_id') if isinstance(v,dict) else v for v in ids]
+    ids=[m.get('id',m.get('user_id')) for m in message.get('mentions') or [] if isinstance(m,dict)]
+    return [v.get('open_id') or v.get('user_id') if isinstance(v,dict) else v for v in ids]
+
+_BROADCAST=re.compile(r'@(?:所有人|全员|_all(?![a-z0-9_-]))|(?<![a-z0-9_.+-])@(?:all|everyone)(?![a-z0-9_-]|\.\w)|'
+                      r'<at\b[^>]*\b(?:user_id|id)\s*=\s*["\x27]?all["\x27]?(?=[\s/>])',re.I)
+
+def is_broadcast(message):
+    """Handle both structured mentions and CLI-rendered text or rich text."""
+    if message.get('chat_type')!='group':
+        return False
+    return ('all' in mention_ids(message)
+            or any(m.get('key')=='@_all' for m in message.get('mentions') or [] if isinstance(m,dict))
+            or bool(_BROADCAST.search(str(message.get('content','')))))
+
+def collective_request(message):
+    return bool(CONFIG.get('context_minutes') and message.get('msg_type','text') in ('text','post')
+            and not is_broadcast(message)
+            and re.search(r'各位|大家|各模块|全体成员|所有设计',str(message.get('content',''))))
 
 def eligible_text(message, me):
-    """The scheduled reviewer never opens attachments or processes @all."""
+    """Only selected project chats can opt into broadcasts. Never open attachments."""
     if message.get('msg_type', 'text') not in ('text','post'):
         return False
     if message.get('chat_type') == 'group':
+        if is_broadcast(message):
+            chat=message.get('chat_id')
+            return bool(CONFIG.get('include_all_mentions') and isinstance(chat,str) and chat in CONFIG['project_chats'])
         ids = mention_ids(message)
-        if 'all' in ids or (ids and me not in ids):
-            return False
-        # Older +messages-search versions omit the mentions array. The
-        # server-side --is-at-me filter still applies, as does ingest's @all check.
-        if re.search(r'@_all\b|@所有人|@全员|<at\s+user_id=["\x27]all', str(message.get('content',''))):
+        if ids and me not in ids:
             return False
     return True
 
@@ -286,7 +344,8 @@ def collect_projects(state,me,now,found,*,force=False):
     for chat in set(cursors)-set(allowed):
         del cursors[chat]
     for key,item in list(state['pending'].items()):
-        if item.get('project_chat') and item['project_chat'] not in allowed:
+        if ((item.get('project_chat') and item['project_chat'] not in allowed)
+                or (item.get('broadcast') and not CONFIG.get('include_all_mentions'))):
             del state['pending'][key]
             state.get('review_retry',{}).pop(key,None)
             state['index'].pop(key,None)
@@ -373,20 +432,9 @@ def collect(state,now, *, text_only=False, mentions_only=False, force_projects=F
         for m in result['messages']:
             if m['message_id'] in part:
                 if text_only:
-                    # A lookup by ID doesn't prove that an edited message still
-                    # mentions the user. Retire stale suggestions without
-                    # submitting the new text or touching any accepted task.
-                    key=m['message_id']
-                    text=m.get('content')
-                    old=state['index'].get(key,{})
-                    if m.get('deleted') or (isinstance(text,str) and text and digest(text)!=old.get('version')):
-                        state['pending'].pop(key,None)
-                        state.get('review_retry',{}).pop(key,None)
-                        old.pop('version',None)
-                        for source,item in state['items'].items():
-                            if source.partition('.')[0]==key:
-                                item['withdrawn']=True
-                    got.add(key)
+                    # A lookup by ID doesn't establish who was mentioned.
+                    _retire_changed(state,m)
+                    got.add(m['message_id'])
                     continue
                 ingest(state,m,me,now)
                 got.add(m['message_id'])
