@@ -440,7 +440,8 @@ def build_digest_prompt(target_day: str, sessions: list, todos: list) -> str:
     todo_lines = []
     for t in todos:
         mark = "已完成" if t["status"] == "done" else "待推进"
-        due = f" (截止 {t['due_time']})" if t.get("due_time") else ""
+        deadline = t.get("due_time") or t.get("inbox_due")
+        due = f" (截止 {deadline})" if deadline else ""
         todo_lines.append(f"  - [{mark}][{t['priority']}] {t['title']}{due}")
     todo_block = "\n".join(todo_lines) if todo_lines else "  - （今日暂无手动待办）"
 

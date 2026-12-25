@@ -196,6 +196,18 @@ def add_card_labels(items):
     for item in items:
         cid = item.get("id", "")
         source = item.get("source")
+        if source == "claude" or (not source and isinstance(cid, str) and cid.startswith("claude:")):
+            # Claude Code sends its customized title with SessionStart. Never
+            # look up the session in another client's database or transcript.
+            item.update(source="claude", isCLI=True)
+            title = request_preview(item.get("title"))
+            preview = item.get("requestPreview")
+            if not isinstance(preview, str):
+                preview = request_preview(item.get("task"))
+            if title:
+                item["conversationTitle"] = title
+            item["requestPreview"] = "" if preview == title else preview
+            continue
         if not isinstance(cid, str) or source not in (None, "codex", "antigravity"):
             continue
         codex = source == "codex" or (source is None and cid.startswith("codex:"))

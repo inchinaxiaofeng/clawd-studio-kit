@@ -248,6 +248,23 @@ def capture_task(title: str, source: str, project: str, session: str = "",
         return dict(created=True, id=tid, status="todo")
 
 
+def _has_desk_links(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_link'").fetchone()
+
+
+def _tasks_with_deadlines(conn, rows):
+    """Preserve the existing HH:MM field and add absolute inbox dates separately."""
+    items = [dict(r) for r in rows]
+    if items and _has_desk_links(conn):
+        for item in items:
+            if not item["due_time"]:
+                linked = conn.execute("SELECT due FROM desk_link WHERE task=? AND source GLOB 'om_*'",
+                                      (item["id"],)).fetchone()
+                if linked and linked["due"]:
+                    item["inbox_due"] = linked["due"]
+    return items
+
+
 def list_today_tasks() -> list:
     rollover_and_reset_daily()
     today = today_str()
@@ -262,7 +279,7 @@ def list_today_tasks() -> list:
             """,
             (today, today, today),
         ).fetchall()
-    items = [dict(r) for r in rows]
+        items = _tasks_with_deadlines(conn, rows)
     items.sort(
         key=lambda t: (
             1 if t["status"] == "done" else 0,
@@ -311,6 +328,12 @@ def delete_task(task_id: int) -> None:
 def update_task(task_id: int, title: str, priority: str, due_time: str, is_daily: bool) -> None:
     priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
     with transaction() as conn:
+        if _has_desk_links(conn):
+            # A manually changed (or subsequently cleared) clock wins. Keep
+            # the source/version so an accepted item cannot reappear.
+            conn.execute("""UPDATE desk_link SET due='' WHERE source GLOB 'om_*'
+                            AND task IN (SELECT id FROM tasks WHERE id=? AND due_time<>?)""",
+                         (task_id, due_time.strip()))
         conn.execute(
             """
             UPDATE tasks
@@ -436,7 +459,7 @@ def list_ai_sessions(target_date: str = "") -> list:
 def due_state(task: dict, now: datetime = None) -> str:
     if task.get("status") != "todo":
         return "normal"
-    due = (task.get("due_time") or "").strip()
+    due = (task.get("due_time") or task.get("inbox_due") or "").strip()
     if not due or ":" not in due:
         return "normal"
     now = now or datetime.now()
@@ -448,8 +471,11 @@ def due_state(task: dict, now: datetime = None) -> str:
         except Exception:
             pass
     try:
-        hh, mm = map(int, due.split(":", 1))
-        due_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if not task.get("due_time") and task.get("inbox_due"):
+            due_dt = datetime.strptime(due, "%Y-%m-%d %H:%M")
+        else:
+            hh, mm = map(int, due.split(":", 1))
+            due_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         diff = (due_dt - now).total_seconds()
         if diff <= 0:
             return "overdue"
@@ -570,13 +596,13 @@ def check_and_fire_reminders() -> dict:
             result["nagged_ids"].append(t["id"])
             if ds == "overdue":
                 send_desktop_notify(
-                    f"⏰ Clawd 催办：任务已到点 ({t['due_time']})",
+                    f"⏰ Clawd 催办：任务已到点 ({t['due_time'] or t.get('inbox_due')})",
                     f"[{t['priority']}] {t['title']}",
                     urgency="critical",
                 )
             else:
                 send_desktop_notify(
-                    f"🔔 Clawd 提醒：距离截止不到 15 分钟 ({t['due_time']})",
+                    f"🔔 Clawd 提醒：距离截止不到 15 分钟 ({t['due_time'] or t.get('inbox_due')})",
                     f"[{t['priority']}] {t['title']}",
                     urgency="normal",
                 )
@@ -622,8 +648,8 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
             """,
             (day, day, day),
         ).fetchall()
+        items = _tasks_with_deadlines(conn, rows)
 
-    items = [dict(r) for r in rows]
     done_items = [t for t in items if t["status"] in ("done", "archived") and (t["completed_at"] or "").startswith(day)]
     todo_items = [t for t in items if t["status"] == "todo"]
     done_items.sort(key=lambda t: (PRIO_ORDER.get(t["priority"], 9), t["completed_at"]))
@@ -656,7 +682,8 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
     if todo_items:
         for t in todo_items:
             daily_tag = " 🔁" if t.get("is_daily") else ""
-            due = f" (截止 `{t['due_time']}`)" if t.get("due_time") else ""
+            deadline = t.get("due_time") or t.get("inbox_due")
+            due = f" (截止 `{deadline}`)" if deadline else ""
             pomo = f" (🍅×{t['pomo_count']})" if t.get("pomo_count") else ""
             lines.append(f"- [ ] **[{t['priority']}]**{daily_tag} {t['title']}{due}{pomo}")
     else:

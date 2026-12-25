@@ -71,7 +71,8 @@ def dump(name,obj):
     os.replace(f.name,ROOT/name)
 
 def call(*args):
-    p=subprocess.run([CLI,*args],capture_output=True,timeout=100,encoding='utf8')
+    p=subprocess.run([CLI,*args],capture_output=True,timeout=100,encoding='utf8',
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if p.returncode:
         raise RuntimeError('飞书读取失败，请检查 CLI 授权、权限或网络')
     doc=json.loads(p.stdout)
@@ -131,11 +132,37 @@ def ingest(state,m,me,now):
     state['pending'][key]=dict(text=body[:3400],edited=bool(old) or bool(m.get('updated')),
                                version=version,origin=origin,image_count=len(image_keys(body)))
 
-def collect(state,now):
+def eligible_text(message, me):
+    """The scheduled reviewer never opens attachments or processes @all."""
+    if message.get('msg_type', 'text') not in ('text','post'):
+        return False
+    if message.get('chat_type') == 'group':
+        mentions = message.get('mentions') or []
+        ids = [m.get('id') for m in mentions if isinstance(m, dict)]
+        ids = [v.get('open_id') if isinstance(v, dict) else v for v in ids]
+        if 'all' in ids or (ids and me not in ids):
+            return False
+        # Older +messages-search versions omit the mentions array. The
+        # server-side --is-at-me filter still applies, as does ingest's @all check.
+        if re.search(r'@_all\b|@所有人|@全员|<at\s+user_id=["\x27]all', str(message.get('content',''))):
+            return False
+    return True
+
+
+def collect(state,now, *, text_only=False, mentions_only=False):
     me=call('auth','status','--json')['identities']['user']['openId']
     if not me or state.setdefault('account',digest(me))!=digest(me):
         raise ValueError('帐号变化，停止混用收件箱')
     last=state.get('last',0)
+    if mentions_only and last:
+        # A short overlap covers indexing lag. Do not advance the private-chat
+        # watermark or repeat the full history sweep on every minute tick.
+        start=max(state.get('first',0), min(state.get('mentions_at',last)-60, now.timestamp()-300))
+        for m in search('group',dt.datetime.fromtimestamp(start,TZ),now):
+            if eligible_text(m,me):
+                ingest(state,m,me,now)
+        state['mentions_at']=now.timestamp()
+        return
     weekly=bool(last and now.timestamp()-state.get('weekly',0)>=604800)
     wide=weekly or now.timestamp()-state.get('wide',0)>=14400
     daily=not last or now.timestamp()-state.get('daily',0)>=86400
@@ -150,8 +177,10 @@ def collect(state,now):
     cursor=start
     while cursor<now:
         stop=min(cursor+dt.timedelta(days=3),now)
-        for kind in ['p2p','group']:
+        for kind in (['group','p2p'] if text_only else ['p2p','group']):
             for m in search(kind,cursor,stop):
+                if text_only and not eligible_text(m,me):
+                    continue
                 ingest(state,m,me,now)
                 found.add(m['message_id'])
         cursor=stop
@@ -167,6 +196,11 @@ def collect(state,now):
         got=set()
         for m in result['messages']:
             if m['message_id'] in part:
+                if text_only and not m.get('deleted'):
+                    # A lookup by ID doesn't prove that an edited message still
+                    # mentions the user. Only the filtered search can submit it.
+                    got.add(m['message_id'])
+                    continue
                 ingest(state,m,me,now)
                 got.add(m['message_id'])
         missing+=len(set(part)-got)
@@ -177,6 +211,8 @@ def collect(state,now):
             state['index'][k].pop('link',None)
     state['missing']=missing
     state['last']=now.timestamp()
+    if text_only:
+        state['mentions_at']=state['last']
     if wide: state['wide']=state['last']
     if daily: state['daily']=state['last']
     if weekly or not last: state['weekly']=state['last']

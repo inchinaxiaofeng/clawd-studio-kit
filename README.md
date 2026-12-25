@@ -1,6 +1,6 @@
 # Clawd Studio Kit（Windows、macOS、Linux）
 
-一套专为 **多开 AI 编程会话（Antigravity + Codex）** 打造的轻量效率套件，仅需 Python 标准库。面板和待办使用本机缓存及 SQLite。生成 AI 日报会把当天的会话片段和待办交给你配置的 Codex 服务，选择 AGY 润色时还会调用 Antigravity 并联网检索。
+Clawd Studio Kit 通过本机面板跟踪 Antigravity 和 Codex，Windows 还可接入 Claude Code。面板和待办使用 Python 标准库、本机缓存及 SQLite。生成 AI 日报会把当天的 Antigravity、Codex 会话片段和待办交给你配置的 Codex 服务，选择 AGY 润色时还会调用 Antigravity 并联网检索。
 
 ## 日报中心
 
@@ -12,7 +12,7 @@
 
 ## 核心功能
 
-1. **多 AI 会话实时监控（Antigravity + Codex）**
+1. **多 AI 会话实时监控**
    - 通过全局 Hook 自动感知所有并发会话的 `运行中 / 后台中 / 回复完成 / 出错` 状态（带 5 秒写盘节流，不伤 SSD）。
    - 刚跑完的会话自动标 **`✦ 未读`**，点击卡片可切回对应项目窗口并消掉未读。
    - Clawd Float 运行时，正常完成只在灵动岛提示。未运行或无法确认运行状态时，单轮用时至少 **20 秒** 的完成任务会发系统通知。任务出错始终发系统通知，不限时长。Linux 沿用原有桌面通知规则。
@@ -43,7 +43,9 @@ python -X utf8 .\windows.py install --schedule
 - 安装器将命令目录追加到用户 PATH，重开终端即可运行 `agy-start`、`agy-stop`、`agy-board`、`todo` 和 `clawd-daily-recap`。可用 `--no-path` 跳过 PATH 修改。脚本安装在 `$HOME\.gemini\config\scripts`，配置在 `$HOME\.config\clawd-studio`。
 - 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。安装器不会替你授予信任。
 - 在 [Codex 设置的 Hooks 页](https://developers.openai.com/codex/hooks/)、输入框旁的「Review hooks」或 CLI 的 `/hooks` 中查找用户级 `hooks.json`。如果列表只显示事件，展开 `SessionStart` 等事件的 Python 命令，核对末尾的 `session-tracker.py" --source codex`。同一脚本还对应 `UserPromptSubmit`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。审核并信任这六条后，在新会话中验证面板更新。
-- `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。点击会话时按项目名匹配窗口标题，标题未包含项目名或系统拒绝切换前台时仍可标为已读。Clawd Float 原生灵动岛仅支持 macOS。
+- 已有 Claude Code 用户目录时，安装器在 `~/.claude/settings.json` 合并 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)，支持 `CLAUDE_CONFIG_DIR`。可用 `install --claude` 显式安装，或 `install --no-claude` 移除本工具注册的 Claude 事件。安装后新开或恢复会话，发送一次任务，可在 `/hooks` 核对。不会扫描 Claude 历史对话。追踪程序在本机记录短提示和状态，不批准任何操作，也不会将 Claude 对话加入自动日报。部分旧版客户端在中断后要等空闲通知或退出才会更新。
+- `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。Windows 原生灵动岛见 [GlassIsland 的 Windows 分支](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows)。命令行会话可在灵动岛中右键复制恢复命令。按项目名匹配窗口时，若标题未包含项目名或系统拒绝切换前台，仍可标为已读。
+- 可选的 [Windows 飞书待确认收件箱](inbox/README.md#Windows-飞书待确认收件箱) 默认关闭。另行授权并启用后，可每分钟检查直接提及、每小时检查私聊，使用 Codex 生成候选，仅在本人确认后加入待办。
 - `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
 - 升级时先执行 `agy-stop`，拉取代码后重新安装，再执行 `agy-start`。如需清理已识别的后台会话缓存，运行 `python -X utf8 "$HOME\.gemini\config\scripts\session-tracker.py" --sync`。
 

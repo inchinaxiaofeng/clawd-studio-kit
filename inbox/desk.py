@@ -144,6 +144,34 @@ def change(db,request,items):
     db.execute("INSERT OR REPLACE INTO desk_link VALUES(?,?,?,?,?,?,?)",
                (key,v,task,row['project'],due,row['origin'],row['note']))
 
+
+def hud_candidates(db, action='read', source='', version=''):
+    """Only the delivered Feishu summaries, never raw messages or history imports."""
+    if action not in ('read', 'accept', 'ignore'):
+        raise ValueError('unknown action')
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    with db:
+        # Serialize changes with the other widgets. Always reread the delivered
+        # file after acquiring the write lock, even for a just-rendered card.
+        db.execute('BEGIN' if action == 'read' else 'BEGIN IMMEDIATE')
+        before = INCOMING.stat()
+        feed = json.loads(INCOMING.read_text(encoding='utf-8'))
+        if not isinstance(feed, dict) or not isinstance(feed.get('items'), list):
+            raise ValueError('invalid feed')
+        rows = [r for r in queue(db, feed) if r['source'].startswith('om_') and not r['closed']]
+        if action != 'read':
+            change(db, dict(action=action, source=source, version=version), rows)
+            # Delivery replaces the entire file atomically. Roll back if a
+            # replacement invalidated the version while processing this click.
+            after = INCOMING.stat()
+            if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                raise ValueError('stale feed')
+            return []
+    fields = ('source', 'version', 'title', 'level', 'project', 'due', 'note', 'previous')
+    return [{key: row[key] for key in fields} for row in rows]
+
+
 def snapshot(db,feed,request):
     db.row_factory=sqlite3.Row
     db.executescript(SCHEMA)

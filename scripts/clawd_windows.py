@@ -14,6 +14,7 @@ SCRIPTS = Path.home() / ".gemini/config/scripts"
 HUD = SCRIPTS / "agy-hud-web"
 URL = "http://127.0.0.1:23338/"
 TASK_MARKER = Path.home() / ".config/clawd-studio/windows-task"
+INBOX_MARKER = TASK_MARKER.with_name("windows-inbox-task")
 # A kernel event is scoped to this Windows login and profile. It disappears
 # when the process exits, even on a crash. Never stop a process by PID/name.
 EVENT = "Local\\ClawdStudio-" + hashlib.sha256(os.fsencode(str(SCRIPTS))).hexdigest()[:24]
@@ -92,20 +93,27 @@ def stop():
     print("Clawd Studio HUD 已停止")
 
 
-def schedule(enable):
+def schedule(enable, *, inbox=False):
     """Register a limited, interactive task. Never replace another user's job."""
     script = r"""
 $ErrorActionPreference = 'Stop'
 $user = [Security.Principal.WindowsIdentity]::GetCurrent()
-$name = 'Clawd Studio Daily Recap ' + $user.User.Value
+$inbox = $env:CLAWD_JOB -eq 'inbox'
+$name = if ($inbox) { 'Clawd Studio Feishu Inbox ' } else { 'Clawd Studio Daily Recap ' }
+$name += $user.User.Value
 $jobs = @(Get-ScheduledTask -TaskPath '\' | Where-Object { $_.TaskName -eq $name })
-$argsLine = '-I -X utf8 "' + $env:CLAWD_RECAP + '" --skip-if-exists'
+$argsLine = '-I -X utf8 "' + $env:CLAWD_SCRIPT + '" '
+$argsLine += if ($inbox) { 'run --scheduled' } else { '--skip-if-exists' }
 if ($jobs.Count -gt 0 -and ($jobs[0].Actions.Count -ne 1 -or $jobs[0].Actions[0].Arguments -ne $argsLine)) {
     throw 'An unrelated scheduled task uses this name.'
 }
 if ($env:CLAWD_ENABLE -eq '1') {
     $action = New-ScheduledTaskAction -Execute $env:CLAWD_PYTHON -Argument $argsLine -WorkingDirectory $env:CLAWD_DIR
-    $trigger = New-ScheduledTaskTrigger -Daily -At '17:00'
+    if ($inbox) {
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    } else {
+        $trigger = New-ScheduledTaskTrigger -Daily -At '17:00'
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $user.Name -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 35)
     Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
@@ -115,16 +123,19 @@ if ($env:CLAWD_ENABLE -eq '1') {
 """
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     python = Path(sys.executable).with_name("pythonw.exe")
-    env = dict(os.environ, CLAWD_RECAP=str(SCRIPTS / "clawd-daily-recap"), CLAWD_DIR=str(SCRIPTS),
+    target = SCRIPTS / ("inbox/assistant.py" if inbox else "clawd-daily-recap")
+    env = dict(os.environ, CLAWD_SCRIPT=str(target), CLAWD_DIR=str(SCRIPTS),
+               CLAWD_JOB="inbox" if inbox else "daily",
                CLAWD_PYTHON=str(python if python.exists() else sys.executable),
                CLAWD_ENABLE="1" if enable else "0")
     subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
                    env=env, check=True, timeout=45)
+    marker = INBOX_MARKER if inbox else TASK_MARKER
     if enable:
-        TASK_MARKER.touch()
+        marker.touch()
     else:
-        TASK_MARKER.unlink(missing_ok=True)
-    print("17:00 日报计划已启用" if enable else "17:00 日报计划已取消")
+        marker.unlink(missing_ok=True)
+    print(("飞书直接提及检查" if inbox else "17:00 日报") + ("计划已启用" if enable else "计划已取消"))
 
 
 if __name__ == "__main__":

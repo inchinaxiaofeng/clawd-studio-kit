@@ -31,6 +31,8 @@ CYAN = "\033[36m"
 WHITE = "\033[37m"
 
 STATUS_ORDER = {
+    "WAITING_FOR_INPUT": -1,
+    "WAITING_FOR_APPROVAL": -1,
     "RUNNING": 0,
     "BG_WAIT": 1,
     "ERROR": 2,
@@ -40,6 +42,8 @@ STATUS_ORDER = {
 }
 
 STATUS_STYLE = {
+    "WAITING_FOR_INPUT": (f"{BOLD}{YELLOW}", "? REPLY   "),
+    "WAITING_FOR_APPROVAL": (f"{BOLD}{YELLOW}", "? APPROVE "),
     "RUNNING": (f"{BOLD}{CYAN}", "● RUNNING "),
     "BG_WAIT": (f"{BOLD}{YELLOW}", "◐ BG_WAIT "),
     "ERROR":   (f"{BOLD}{RED}", "✖ ERROR   "),
@@ -124,7 +128,8 @@ def clear_finished() -> int:
         return 0
     with session_lock(LOCK_FILE):
         sessions = load_sessions()
-        kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
+        kept = {k: v for k, v in sessions.items()
+                if v.get("status") in ("RUNNING", "BG_WAIT", "WAITING_FOR_INPUT", "WAITING_FOR_APPROVAL")}
         count = len(sessions) - len(kept)
         if count:
             tmp = STATE_FILE.with_suffix(".tmp")
@@ -185,7 +190,7 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
 
     lines = []
     now_str = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
-    title = f"{BOLD}Antigravity Session Board{RESET}  {DIM}{now_str}{RESET}"
+    title = f"{BOLD}Clawd Studio Session Board{RESET}  {DIM}{now_str}{RESET}"
     if watch_interval > 0:
         title += f"  {DIM}(刷新: {watch_interval:g}s | Ctrl-C 退出){RESET}"
     lines.append(title)
@@ -217,7 +222,7 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
     lines.append(header)
 
     if not items:
-        lines.append(f"  {DIM}(暂无会话记录 —— 新的 Antigravity 会话启动或下一轮交互后会自动上报){RESET}")
+        lines.append(f"  {DIM}(暂无会话记录，下一轮交互后会自动上报){RESET}")
     else:
         for it in items:
             st = it.get("status", "IDLE")

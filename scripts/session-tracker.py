@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hook script that tracks session states for agy-board."""
+"""Track Antigravity, Codex and Claude Code lifecycle events for Clawd Studio."""
 
 import json
 import os
@@ -20,6 +20,7 @@ except Exception:
     daily_db = None
 
 LONG_TASK_NOTIFY_SECONDS = 20.0
+WAITING = ("WAITING_FOR_INPUT", "WAITING_FOR_APPROVAL")
 
 CACHE_DIR = Path.home() / ".cache"
 HIDDEN_FILE = CACHE_DIR / "agy-internal-sessions.json"
@@ -296,13 +297,45 @@ def empty_codex_end(entry: dict) -> bool:
             and not any(entry.get(key) for key in ("turnStartTs", "task", "title", "unread", "error")))
 
 
+def claude_event(payload, event, previous):
+    """Translate Claude Code notifications without retaining tool input or replies."""
+    if event == "Notification":
+        kind = payload.get("notification_type")
+        if kind == "idle_prompt":
+            # Older Claude Code builds have no Interrupt event. Never turn a
+            # completed or failed response into an apparent request for input.
+            return "Interrupt" if previous in ("RUNNING", *WAITING) else ""
+        if kind == "permission_prompt":
+            return "WaitingForInput" if previous == "WAITING_FOR_INPUT" else "PermissionRequest"
+        if kind in ("elicitation_dialog", "elicitation_url_dialog"):
+            return "WaitingForInput"
+        return ""
+    if event in ("PermissionRequest", "PreToolUse") and payload.get("tool_name") == "AskUserQuestion":
+        return "WaitingForInput"
+    if event == "PostToolUseFailure":
+        # Failed tools can be retried during the same turn. Only StopFailure
+        # terminates the whole turn with an API error.
+        return "PostToolUse"
+    if event == "SessionEnd":
+        # Exiting or switching sessions is not a second successful answer.
+        return "Interrupt" if previous in ("RUNNING", *WAITING) else ""
+    if event == "SessionStart" and payload.get("source") == "compact":
+        return ""
+    if event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse",
+                 "Stop", "StopFailure", "Interrupt"):
+        return event
+    return ""
+
+
 def update_state(payload: dict, source: str = "antigravity") -> None:
     event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
     cid = payload.get("conversationId") or payload.get("session_id") or payload.get("thread_id") or ""
     if not cid or not event:
         return
-    if source == "codex" and not str(cid).startswith("codex:"):
-        cid = f"codex:{cid}"
+    if source == "claude" and payload.get("agent_id"):
+        return  # Nested tools share a session ID with the main conversation.
+    if source in ("codex", "claude") and not str(cid).startswith(source + ":"):
+        cid = f"{source}:{cid}"
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ts = now_ts()
@@ -331,7 +364,18 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             or ""
         )
         hidden = hidden_ids()
-        if source == "codex":
+        if source == "claude":
+            event = claude_event(payload, event, prev_status)
+            if not event:
+                return
+            raw_task = payload.get("prompt") if event == "UserPromptSubmit" else ""
+            if event == "SessionStart" and not entry and not payload.get("session_title"):
+                return  # Blank new terminals do not displace actual tasks.
+            if event == "SessionStart" and payload.get("session_title"):
+                entry["title"] = clean_text(str(payload["session_title"]))
+            entry["isCLI"] = True
+            internal = False
+        elif source == "codex":
             # An internal turn must not overwrite a genuine thread.
             internal = internal_codex_prompt(
                 raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
@@ -374,9 +418,12 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
         entry["lastEvent"] = event
 
         if event == "SessionStart":
-            if prev_status != "RUNNING":
+            if prev_status != "RUNNING" or source == "claude":
                 entry["status"] = "IDLE"
                 entry["statusSince"] = ts
+            if source == "claude":
+                entry["unread"] = False
+                entry["error"] = ""
 
         elif event in ("PreInvocation", "UserPromptSubmit"):
             inv = payload.get("invocationNum", 0)
@@ -392,7 +439,7 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             else:
                 entry["status"] = "RUNNING"
             entry["invocationNum"] = inv
-            if daily_db is not None:
+            if daily_db is not None and source != "claude":
                 try:
                     daily_db.record_ai_session(
                         session_id=cid,
@@ -407,16 +454,26 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 except Exception:
                     pass
 
+        elif source == "claude" and event in ("PermissionRequest", "WaitingForInput"):
+            status = "WAITING_FOR_APPROVAL" if event == "PermissionRequest" else "WAITING_FOR_INPUT"
+            if status != prev_status:
+                entry["statusSince"] = ts
+            entry["status"] = status
+
         elif event == "PostToolUse":
             if prev_status == "RUNNING" and (ts - float(prev_updated or 0)) < 5.0:
                 return
             entry["status"] = "RUNNING"
+            if prev_status in WAITING:
+                entry["statusSince"] = entry.get("turnStartTs", ts)
             entry.setdefault("statusSince", ts)
 
-        elif event in ("Stop", "Interrupt", "SessionEnd"):
+        elif event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
             reason = payload.get("terminationReason") or ("USER_CANCELED" if event == "Interrupt" else "")
             fully_idle = payload.get("fullyIdle", True)
             err = clean_text(str(payload.get("error") or ""), 120)
+            if event == "StopFailure":
+                reason = "ERROR"
 
             if not fully_idle:
                 new_status = "BG_WAIT"
@@ -437,13 +494,14 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             entry["error"] = err
             if source == "codex" and cid not in sessions and empty_codex_end(entry):
                 return
-            if new_status in ("DONE", "ERROR") and prev_status in ("RUNNING", "BG_WAIT"):
+            if new_status in ("DONE", "ERROR") and (prev_status in ("RUNNING", "BG_WAIT", *WAITING)
+                                                   or source == "claude"):
                 entry["unread"] = True
 
             if new_status != prev_status or new_status in ("DONE", "ERROR", "CANCELED"):
                 append_event(ts, new_status, entry.get("workspace", ws), cid, task, reason or err)
 
-            if daily_db is not None and fully_idle and event == "Stop":
+            if daily_db is not None and source != "claude" and fully_idle and event == "Stop":
                 try:
                     daily_db.record_ai_session(
                         session_id=cid,
@@ -458,14 +516,14 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 except Exception:
                     pass
 
-            if fully_idle and event == "Stop" and (
+            if fully_idle and event in ("Stop", "StopFailure") and (
                 new_status == "ERROR"
                 or (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS
                     and not island_running())
             ):
                 try:
                     ws_lbl = entry.get("workspace", ws)
-                    src_lbl = "Codex" if source == "codex" else "Antigravity"
+                    src_lbl = {"codex": "Codex", "claude": "Claude Code"}.get(source, "Antigravity")
                     dur_m, dur_s = divmod(int(turn_elapsed), 60)
                     dur_str = f"{dur_m}m{dur_s:02d}s" if dur_m else f"{dur_s}s"
                     if new_status == "ERROR":
@@ -482,7 +540,8 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                     pass
 
         sessions[cid] = entry
-        sync_from_ls(sessions, ts, skip_cid=cid)
+        if source != "claude":
+            sync_from_ls(sessions, ts, skip_cid=cid)
 
         # Prune very old non-running sessions
         cutoff = ts - PRUNE_AFTER_SECONDS
@@ -498,7 +557,7 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
 def filter_existing(sessions: dict, ts: float) -> None:
     """Migrate old cache entries under the same lock as incoming hooks."""
     removed = excluded_agy({cid: row.get("workspacePath") or row.get("workspace")
-                            for cid, row in sessions.items() if not cid.startswith("codex:")})
+                            for cid, row in sessions.items() if not cid.startswith(("codex:", "claude:"))})
     removed.update(cid for cid, row in sessions.items()
                    if cid.startswith("codex:") and internal_codex_entry(row))
     # Drop empty end events without suppressing later turns under the same ID.
