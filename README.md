@@ -43,7 +43,7 @@ python -X utf8 .\windows.py install --schedule
 - 安装器将命令目录追加到用户 PATH，重开终端即可运行 `agy-start`、`agy-stop`、`agy-board`、`todo` 和 `clawd-daily-recap`。可用 `--no-path` 跳过 PATH 修改。脚本安装在 `$HOME\.gemini\config\scripts`，配置在 `$HOME\.config\clawd-studio`。
 - 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。安装器不会替你授予信任。
 - 在 [Codex 设置的 Hooks 页](https://developers.openai.com/codex/hooks/)、输入框旁的「Review hooks」或 CLI 的 `/hooks` 中查找用户级 `hooks.json`。如果列表只显示事件，展开 `SessionStart` 等事件的 Python 命令，核对末尾的 `session-tracker.py" --source codex`。同一脚本还对应 `UserPromptSubmit`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。审核并信任这六条后，在新会话中验证面板更新。
-- 已有 Claude Code 用户目录时，安装器在 `~/.claude/settings.json` 合并 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)，支持 `CLAUDE_CONFIG_DIR`。可用 `install --claude` 显式安装，或 `install --no-claude` 移除本工具注册的 Claude 事件。安装后新开或恢复会话，发送一次任务，可在 `/hooks` 核对。不会扫描 Claude 历史对话。追踪程序在本机记录短提示和状态，不批准任何操作，也不会将 Claude 对话加入自动日报。部分旧版客户端在中断后要等空闲通知或退出才会更新。
+- 已有 Claude Code 用户目录时，安装器在 `~/.claude/settings.json` 合并 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)，支持 `CLAUDE_CONFIG_DIR`。可用 `install --claude` 显式安装，或 `install --no-claude` 移除本工具注册的 Claude 事件。安装后新开或恢复会话，发送一次任务，可在 `/hooks` 核对。追踪程序在本机记录短提示和状态，不批准任何操作，也不会将 Claude 对话加入自动日报。部分旧版客户端在中断后要等空闲通知或退出才会更新。
 - `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。Windows 原生灵动岛见 [GlassIsland 的 Windows 分支](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows)。命令行会话可在灵动岛中右键复制恢复命令。按项目名匹配窗口时，若标题未包含项目名或系统拒绝切换前台，仍可标为已读。
 - 可选的 [Windows 飞书待确认收件箱](inbox/README.md#Windows-飞书待确认收件箱) 默认关闭。授权并启用后，每分钟检查直接提及，按配置整理私聊和[选定项目群](inbox/README.md#选择项目群)中的文字。Codex 生成候选，仅在本人确认后加入待办。
 - `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
@@ -55,6 +55,21 @@ python -X utf8 .\windows.py install --schedule
 python -B -m unittest discover -s tests
 python -B -m unittest discover -s inbox
 ```
+
+## Windows 会话标题
+
+[Clawd Island 1.5](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows) 会单独展示目标短标题和最近的用户要求。自动总结默认关闭。启用后，Windows 本机面板会用当前 Codex CLI 账号处理可见的 Claude Code、Codex 和 Antigravity 会话，消耗该账号额度。请先确认这些请求可以交给所配置的模型处理。
+
+在 `~/.config/clawd-studio/session-titles.json` 中保存以下设置。重启本机面板后生效。改为 `false` 并重启即可停用。
+
+```json
+{"enabled": true}
+```
+
+- 每个会话独立提炼，按客户端和会话编号区分，同一个项目也可以有多个标题。识别到手动命名时优先使用它。仅改变桌面卡片和本机面板的显示，不修改原对话。
+- 只有本机面板当前返回的会话会进入标题队列，最多 10 条。输入限已有名称、上次摘要以及首条和近三条不同的有效用户请求，每条最多 120 个字符。过滤常见凭证、路径、网址和系统通知。自动脱敏有局限，请勿在请求中包含机密。
+- 首次加载时可从对应会话的 Codex 索引和近期用户消息、Claude Code 本机名称和输入历史补齐缺失的目标。不会把完整会话、工具结果、附件或客户端会话编号作为标题输入。生成器在临时目录运行，关闭 Hook、工具和搜索。模型失败时沿用本地标题，15 分钟后重试。
+- 生成结果保存在 `~/.cache/clawd-session-titles.json`。缓存只保留标题、时间、生成标志与摘要指纹。Hook 启用期间另在 `~/.cache/agy-sessions.json` 中保留上述短请求，面板接口不会返回这组历史请求。已有标题只在有效目标输入发生变化后复核，最短间隔 10 分钟。进度更新、切换窗口和简单确认不会单独触发改名。
 
 ## 快速安装（macOS / Linux）
 

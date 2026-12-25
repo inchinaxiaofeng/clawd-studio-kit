@@ -140,9 +140,60 @@ def request_preview(text):
         if not marker:
             return ""  # Legacy cache may contain only the first 120 characters.
         text = text[marker.end():]
-    text = re.sub(r'<image\s+name="\[Image #\d+\]"[^>]*>\s*</image>', " ", text)
+    text = re.sub(r'<image\s+name="\[Image #\d+\]"[^>]*>\s*</image>', " ", text).strip()
+    # A desktop export may put image placeholders in a separate content block,
+    # or truncate a tag before its closing delimiter.
+    text = re.split(r"(?i)</?image\b|\[Image #\d+\]|(?:\r?\n)+# Files mentioned by the user:|"
+                    r"(?:\r?\n)+## codex-clipboard-|(?:\r?\n)+Image attachment:", text, maxsplit=1)[0].strip()
+    # CLI notifications and desktop envelopes are not new user assignments.
+    # Match incomplete tags as well, for old 120-character cache entries.
+    if is_suggestion(text) or text.startswith(("# AGENTS.md", _CONSOLIDATION)) or re.match(
+            r"(?i)^</?(?:task-notification|task-id|local-command-\w+|system-reminder|environment_context|"
+            r"send_user_message_question_reply|instructions|command-\w+|teammate-message|hook_event|image)\b", text):
+        return ""
     text = " ".join(text.split())
     return text[:119] + "…" if len(text) > 120 else text
+
+
+_SMALL_TURN = re.compile(
+    r"(?i)(?:好(?:的|了)?|嗯+|行|可以(?:了)?|没问题|确认|同意|收到|谢谢|对|是的?|不用了|"
+    r"已(?:经)?(?:授权|审核|完成)(?:了)?|继续(?:吧|做|执行|完成|加油)?|再试(?:一下|一次)?|"
+    r"推(?:上去|一下|送)|加一下|ok(?:ay)?|yes|no|thanks?|continue|go ahead|keep going|retry|push)"
+)
+
+
+def titles_enabled():
+    path = Path.home() / ".config/clawd-studio/session-titles.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig")).get("enabled") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def title_request(text):
+    """A small, plain-text hint. Reject sensitive turns rather than quoting part of a secret."""
+    if not isinstance(text, str):
+        return ""
+    # Long duplicated Markdown URLs can fill the entire legacy preview before
+    # the user's first sentence. Remove links before enforcing the short limit.
+    text = re.sub(r"(?i)\[https?://[^\]\s]+\]\(https?://[^)\s]+\)", " ", text)
+    text = re.sub(r"(?i)(?:https?|ftp|file|vscode|codex)://[^\s，。；、<>]+|www\.[^\s，。；、]+", " ", text)
+    text = request_preview(text)
+    if not text or re.search(
+            r"(?i)-----BEGIN|(?:api[_ -]?key|token|secret|password|passwd|authorization|cookie|"
+            r"密钥|验证码|密码|口令|私钥|凭证)\s*(?:[:=：]|是|为|\s+\S)|bearer\s+|"
+            r"(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[a-z0-9_-]{5,}|"
+            r"(?:[A-Za-z0-9+/=_-]{32,})|<[^>]*>|^\s*(?:ssh |curl |powershell |git |/[\w-]+\s)", text):
+        return ""
+    text = re.sub(r"""(?i)(?:[a-z]:[\\/]|\\\\|(?<![\w.])(?:~/|/|\.\.?/))[^，。；、"'<>]*""", " ", text)
+    text = re.sub(r"(?i)\S+@[\w.-]+\.[a-z]{2,}|(?:ou|oc|om|img|file)_[\w-]{5,}|"
+                  r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)|\d{7,}|"
+                  r"(?<!\w)@[\w.-]+|[a-fA-F0-9]{8}-[a-fA-F0-9-]{24,}", " ", text)
+    text = re.sub(r"\s+", " ", text).strip(" \t\n[]()<>。！.!？?，,;；…")
+    if not re.search(r"[^\W\d_]", text) or _SMALL_TURN.fullmatch(text) or re.fullmatch(
+            r"(?i)[^a-z0-9]*(?:https?|www)[:./…\s]*", text):
+        return ""
+    return text
 
 
 def _card_index(ids, codex):
@@ -190,7 +241,7 @@ def _experiment_label(workspace):
     return f"{label} · {path.name}" if label else ""
 
 
-def add_card_labels(items):
+def add_card_labels(items, manual=None):
     """Enrich the response only. A project name is never a conversation key."""
     groups = {True: [], False: []}
     for item in items:
@@ -206,6 +257,8 @@ def add_card_labels(items):
                 preview = request_preview(item.get("task"))
             if title:
                 item["conversationTitle"] = title
+                if manual is not None:
+                    manual[cid] = title
             item["requestPreview"] = "" if preview == title else preview
             continue
         if not isinstance(cid, str) or source not in (None, "codex", "antigravity"):
@@ -231,5 +284,8 @@ def add_card_labels(items):
                     preview = ""
             if title:
                 item["conversationTitle"] = title
+                if (manual is not None and codex and request_preview(info.get("name"))
+                        and not request_preview(info.get("title")).startswith(title.rstrip("…"))):
+                    manual[item["id"]] = title
             if title or "task" in item or "requestPreview" in item:
                 item["requestPreview"] = "" if preview == title else preview

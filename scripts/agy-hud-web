@@ -31,6 +31,7 @@ CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
 LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 DEFAULT_PORT = 23338
+TITLE_SERVICE = None
 
 
 def load_inbox_module(name, function):
@@ -130,7 +131,7 @@ STATUS_ORDER = {"WAITING_FOR_INPUT": -1, "WAITING_FOR_APPROVAL": -1,
                 "RUNNING": 0, "BG_WAIT": 1, "ERROR": 2, "DONE": 3, "CANCELED": 4, "IDLE": 5}
 
 
-def load_sessions() -> list:
+def load_sessions(*, suggest=False) -> list:
     if not STATE_FILE.exists():
         return []
     try:
@@ -146,7 +147,15 @@ def load_sessions() -> list:
     ]
     items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
     visible = items[:10]
-    add_card_labels(visible)
+    manual = {}
+    add_card_labels(visible, manual)
+    if TITLE_SERVICE is not None:
+        try:
+            TITLE_SERVICE.apply(visible, manual, schedule=suggest)
+        except Exception:
+            pass  # Optional summaries must never affect status or approval alerts.
+    for row in visible:
+        row.pop("titleHints", None)
     return visible
 
 
@@ -738,8 +747,9 @@ class Handler(BaseHTTPRequestHandler):
             todos = db.list_today_tasks()
             for t in todos:
                 t["due_state"] = db.due_state(t, now_dt)
-            state = {"sessions": load_sessions(), "todos": todos}
-            if self._local_client(inbox=True):
+            local = self._local_client(inbox=True)
+            state = {"sessions": load_sessions(suggest=local), "todos": todos}
+            if local:
                 state["inbox"] = load_inbox()
             self._send_json(state)
             return
@@ -856,6 +866,7 @@ def open_compact_window(url: str) -> None:
 
 
 def main():
+    global TITLE_SERVICE
     parser = argparse.ArgumentParser(description="Clawd Studio Web HUD")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-open", action="store_true", help="只启动本地服务，不自动弹窗口")
@@ -864,6 +875,11 @@ def main():
     args = parser.parse_args()
 
     srv = HUDServer(("127.0.0.1", args.port), Handler)
+    if sys.platform == "win32" and srv.server_port == DEFAULT_PORT:
+        from clawd_sessions import titles_enabled
+        if titles_enabled():
+            from clawd_titles import TitleService
+            TITLE_SERVICE = TitleService()
     if sys.platform == "win32" and srv.server_port == DEFAULT_PORT and DESK and INBOX_SYNC:
         try:
             srv.inbox_key = new_read_key()

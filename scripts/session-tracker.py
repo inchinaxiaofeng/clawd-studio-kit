@@ -12,7 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clawd_sessions import (child_ids, excluded_agy, hidden_ids, is_child_workspace,
-                            internal_codex_prompt, replace_cache, request_preview, session_lock)
+                            internal_codex_prompt, replace_cache, request_preview, session_lock,
+                            title_request, titles_enabled)
 
 try:
     import clawd_daily_db as daily_db
@@ -327,7 +328,25 @@ def claude_event(payload, event, previous):
     return ""
 
 
+def remember_title_request(entry: dict, preview: str) -> None:
+    """Keep the first goal plus the three most recent distinct user requests."""
+    if not titles_enabled():
+        entry.pop("titleHints", None)
+        return
+    hint = title_request(preview)
+    if not hint:
+        return
+    hints = entry.get("titleHints")
+    if not isinstance(hints, list) or not hints:
+        entry["titleHints"] = [hint]
+    elif hint != hints[0]:
+        recent = [value for value in hints[1:] if value != hint]
+        entry["titleHints"] = [hints[0], *recent[-2:], hint]
+
+
 def update_state(payload: dict, source: str = "antigravity") -> None:
+    if os.environ.get("CLAWD_TITLE_WORKER") == "1":
+        return  # A background title generator must never create its own card.
     event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
     cid = payload.get("conversationId") or payload.get("session_id") or payload.get("thread_id") or ""
     if not cid or not event:
@@ -356,33 +375,42 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
 
         ws = short_workspace(payload)
         ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
-        raw_task = (
-            payload.get("lastUserInput")
-            or payload.get("prompt")
-            or payload.get("user_prompt")
-            or payload.get("message")
-            or ""
-        )
+        user_turn = event in ("UserPromptSubmit", "PreInvocation")
+        submitted = payload.get("lastUserInput") or payload.get("prompt") or payload.get("user_prompt") or ""
+        if source == "claude":
+            submitted = payload.get("prompt") if event == "UserPromptSubmit" else ""
+        raw_task = ""
+        if user_turn:
+            raw_task = submitted or (payload.get("message") if source != "claude" else "")
+        elif source != "claude" and not entry.get("task"):
+            # Some clients repeat the prompt or send tool output on later hooks.
+            # A lone lifecycle hook may still provide a legacy task.
+            raw_task = submitted if event in ("SessionStart", "SessionEnd") else payload.get("lastUserInput")
+        preview = request_preview(raw_task)
+        attachment = (source == "codex" and isinstance(raw_task, str)
+                      and raw_task.lstrip().startswith("# Files mentioned by the user:"))
+        automated = bool(raw_task) and not preview and not attachment
         hidden = hidden_ids()
         if source == "claude":
             event = claude_event(payload, event, prev_status)
             if not event:
                 return
-            raw_task = payload.get("prompt") if event == "UserPromptSubmit" else ""
-            if event == "SessionStart" and not entry and not payload.get("session_title"):
-                return  # Blank new terminals do not displace actual tasks.
-            if event == "SessionStart" and payload.get("session_title"):
-                entry["title"] = clean_text(str(payload["session_title"]))
+            if event == "SessionStart":
+                title = request_preview(payload.get("session_title"))
+                if not entry and not title:
+                    return  # Blank new terminals do not displace actual tasks.
+                if title:
+                    entry["title"] = title
             entry["isCLI"] = True
             internal = False
         elif source == "codex":
             # An internal turn must not overwrite a genuine thread.
             internal = internal_codex_prompt(
-                raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
-            if cid in hidden and event == "UserPromptSubmit" and raw_task and not internal:
+                submitted or raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
+            if cid in hidden and event == "UserPromptSubmit" and raw_task and not automated and not internal:
                 del hidden[cid]
                 save_hidden(hidden, ts)
-            if event == "SessionStart" and not entry and not raw_task:
+            if event == "SessionStart" and not entry and not internal and (not raw_task or automated):
                 return  # Wait for the prompt to classify this new session.
         else:
             internal = bool(payload.get("parentConversationId") or payload.get("parent_conversation_id")
@@ -396,6 +424,12 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 del sessions[cid]
                 write_state(sessions, ts)
             return
+        if automated and user_turn:
+            # Synthetic prompts such as a Claude task completion must not
+            # replace a pending approval, its title or the user's last request.
+            return
+        if not attachment:
+            raw_task = preview
         task = clean_text(str(raw_task or entry.get("task") or ""))
         model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
         transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
@@ -411,7 +445,9 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             entry["task"] = task
         if raw_task:
             # Keep the legacy task for reports and older clients.
-            entry["requestPreview"] = request_preview(raw_task)
+            entry["requestPreview"] = preview
+            if user_turn and submitted:
+                remember_title_request(entry, preview)
         if model:
             entry["model"] = model
         entry["updatedAt"] = ts
