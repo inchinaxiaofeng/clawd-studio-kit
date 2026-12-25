@@ -44,7 +44,7 @@ def configure_stdio():
 def preferences(path):
     defaults = dict(lark_cli='lark-cli', first_days=3, feishu_enabled=False,
                     feishu_images=False, history_page='', project_chats={},
-                    private_minutes=60, project_minutes=5, include_all_mentions=False,
+                    private_minutes=60, project_minutes=5, include_all_mentions=False, all_groups=False,
                     context_minutes=0, work_focus='', shared_projects={})
     values = json.loads(path.read_text(encoding='utf-8-sig')) if path and path.exists() else {}
     if not isinstance(values, dict) or any(k not in defaults or type(v) is not type(defaults[k])
@@ -59,6 +59,8 @@ def preferences(path):
         raise ValueError('上下文时长需在 0–180 分钟内')
     if len(config['work_focus'])>500 or not all(c.isprintable() for c in config['work_focus']):
         raise ValueError('工作范围应为不超过 500 字的单行说明')
+    if config['all_groups'] and not config['include_all_mentions']:
+        raise ValueError('全群范围需要同时启用 include_all_mentions')
     for chat,group in config['shared_projects'].items():
         if chat not in config['project_chats'] or not isinstance(group,str) or not re.fullmatch(r'[\w-]{1,32}',group):
             raise ValueError('仅可为已选项目群配置合并范围')
@@ -228,8 +230,9 @@ def ingest(state,m,me,now,*,project_chat=None,broadcast=False):
         if broadcast and pending:
             # Search results for one ID can differ in the mentions metadata.
             pending.pop('mention',None)
-            pending.update(project_chat=project_chat,broadcast=True)
-            old['project_chat']=project_chat
+            pending['broadcast']=True
+            if project_chat:
+                pending['project_chat']=old['project_chat']=project_chat
         elif not project_chat and m.get('chat_type')=='group' and pending and not pending.get('broadcast'):
             # The direct-mention search may have indexed this message later.
             old.pop('project_chat',None)
@@ -255,9 +258,9 @@ def ingest(state,m,me,now,*,project_chat=None,broadcast=False):
     if project_chat:
         state['pending'][key]['project_chat']=project_chat
         state['index'][key]['project_chat']=project_chat
-        if broadcast:
-            state['pending'][key]['broadcast']=True
-    elif m.get('chat_type')=='group':
+    if broadcast:
+        state['pending'][key]['broadcast']=True
+    elif not project_chat and m.get('chat_type')=='group':
         state['pending'][key]['mention']=True
 
 
@@ -297,7 +300,8 @@ def ingest_text(state, message, me, now, *, project_chat=None):
     if broadcast:
         # --is-at-me can also yield @all. Apply the same project boundary
         # regardless of whether the mention or project scan got here first.
-        project_chat=message['chat_id']
+        chat=message['chat_id']
+        project_chat=chat if chat in CONFIG['project_chats'] else None
     elif project_chat and me in mention_ids(message):
         project_chat=None
     ingest(state,message,me,now,project_chat=project_chat,broadcast=broadcast)
@@ -324,13 +328,15 @@ def collective_request(message):
             and re.search(r'各位|大家|各模块|全体成员|所有设计',str(message.get('content',''))))
 
 def eligible_text(message, me):
-    """Only selected project chats can opt into broadcasts. Never open attachments."""
+    """The wider opt-in only admits broadcasts from the mention search."""
     if message.get('msg_type', 'text') not in ('text','post'):
         return False
     if message.get('chat_type') == 'group':
         if is_broadcast(message):
             chat=message.get('chat_id')
-            return bool(CONFIG.get('include_all_mentions') and isinstance(chat,str) and chat in CONFIG['project_chats'])
+            return bool(CONFIG.get('include_all_mentions') and isinstance(chat,str)
+                        and re.fullmatch(r'oc_[\w-]{1,128}',chat,re.ASCII)
+                        and (chat in CONFIG['project_chats'] or CONFIG.get('all_groups')))
         ids = mention_ids(message)
         if ids and me not in ids:
             return False
@@ -345,7 +351,8 @@ def collect_projects(state,me,now,found,*,force=False):
         del cursors[chat]
     for key,item in list(state['pending'].items()):
         if ((item.get('project_chat') and item['project_chat'] not in allowed)
-                or (item.get('broadcast') and not CONFIG.get('include_all_mentions'))):
+                or (item.get('broadcast') and (not CONFIG.get('include_all_mentions')
+                    or (not item.get('project_chat') and not CONFIG.get('all_groups'))))):
             del state['pending'][key]
             state.get('review_retry',{}).pop(key,None)
             state['index'].pop(key,None)

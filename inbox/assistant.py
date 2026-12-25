@@ -211,8 +211,8 @@ def prompt_for(messages):
                          related=[plain(v) for v in msg["related"]],
                          recent=msg.get("recent", [])))
         row = rows[-1]
-        if context in projects:
-            if projects[context]:
+        if context in projects or msg.get("broadcast"):
+            if projects.get(context):
                 row["scope"] = scopes.setdefault(projects[context], len(scopes)+1)
             if sync.CONFIG.get("work_focus") and not any(r.get("focus") for r in rows[:-1] if r["context"]==row["context"]):
                 row["focus"] = plain(sync.CONFIG["work_focus"])
@@ -441,6 +441,8 @@ def status():
     prefs = sync.preferences(sync.PREFS)
     return dict(enabled=prefs["feishu_enabled"], private_minutes=prefs["private_minutes"],
                 project_minutes=prefs["project_minutes"], projects=len(prefs["project_chats"]),
+                broadcasts=("all" if prefs["all_groups"] else "selected" if prefs["include_all_mentions"] else "off"),
+                context_minutes=prefs["context_minutes"],
                 projects_failed=sum(bool(p.get("failed")) for p in state.get("project_cursors",{}).values()),
                 watch=service.INBOX_MARKER.exists(), pending=len(state["pending"]),
                 last_run=json.loads(last.read_text(encoding="utf-8")) if last.exists() else None)

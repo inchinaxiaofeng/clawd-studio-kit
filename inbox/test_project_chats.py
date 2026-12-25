@@ -148,6 +148,27 @@ class ProjectChats(unittest.TestCase):
         self.collect(12)
         self.assertFalse(self.state["pending"])
 
+    def test_all_groups_only_expands_mention_search_not_context_or_regular_scans(self):
+        self.config.update(include_all_mentions=True, all_groups=True, context_minutes=90,
+                           work_focus="我需要核对自己的交付")
+        alert = self.row("world", "oc_other", content="@_all 请大家核对交付")
+        self.messages["group"] = [alert, self.row("not_for_me", "oc_other", mentions=[dict(id="ou_x")])]
+        self.messages["oc_other"] = [self.row("ordinary", "oc_other")]
+        self.collect()
+        batch = assistant.next_batch(self.state, True, self.start.timestamp())
+        self.assertEqual([row["id"] for row in batch], ["om_world"])
+        self.assertTrue(batch[0]["broadcast"])
+        self.assertFalse(batch[0].get("project_chat"))
+        self.assertFalse(batch[0].get("mention"))
+        assistant.attach_history(batch, self.state, self.start)
+        self.assertNotIn("oc_other", [call[0] for call in self.calls])
+        prompt = assistant.prompt_for(batch)
+        self.assertIn("我需要核对自己的交付", prompt)
+        self.assertNotIn("oc_other", prompt)
+        self.config["all_groups"] = False
+        self.collect(1, fast=True)
+        self.assertFalse(self.state["pending"])
+
     def test_project_broadcast_is_not_promoted_by_direct_scan(self):
         self.config["include_all_mentions"] = True
         notice = self.row("work", mentions=[{"id": "all"}])
