@@ -387,7 +387,7 @@ def run(scheduled=False):
         stage = "read"
         try:
             now = dt.datetime.now(sync.TZ)
-            fast = scheduled and 0 <= now.timestamp() - state.get("last", 0) < 60*prefs["private_minutes"]
+            fast = scheduled and not sync.scan_due(now.timestamp(), state.get("last", 0), prefs["private_minutes"])
             sync.collect(state, now, text_only=True, mentions_only=fast, force_projects=not scheduled)
             stage = "deliver"
             if not fast or state["pending"] or previous.get("stage") == "deliver":

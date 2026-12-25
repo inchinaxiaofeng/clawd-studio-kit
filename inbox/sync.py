@@ -343,6 +343,15 @@ def eligible_text(message, me):
     return True
 
 
+def scan_due(now, last, minutes):
+    """The one-minute Windows trigger can start a fraction of a second early."""
+    if not last or now < last:
+        return True
+    if minutes == 1:
+        return now // 60 != last // 60
+    return now - last >= 60 * minutes
+
+
 def collect_projects(state,me,now,found,*,force=False):
     """Maintain a separate cursor per approved group. Never broaden a failed search."""
     allowed=CONFIG['project_chats']
@@ -360,7 +369,7 @@ def collect_projects(state,me,now,found,*,force=False):
     for chat in allowed:
         pos=cursors.setdefault(chat,{'first':now.timestamp()-86400})
         last=pos.get('last',0)
-        if not force and now.timestamp()-pos.get('attempt',0)<60*CONFIG['project_minutes']:
+        if not force and not scan_due(now.timestamp(),pos.get('attempt',0),CONFIG['project_minutes']):
             continue
         pos['attempt']=now.timestamp()
         cursor=dt.datetime.fromtimestamp(max(pos['first'],last-300),TZ)

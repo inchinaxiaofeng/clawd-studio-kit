@@ -231,7 +231,7 @@ class ProjectChats(unittest.TestCase):
         self.assertTrue(self.state["pending"]["om_new"]["mention"])
         self.assertNotIn("project_chat",self.state["pending"]["om_new"])
 
-    def test_private_schedule_uses_configured_minutes(self):
+    def run_scheduled_ticks(self, ticks):
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder)
             prefs = home / "inbox.json"
@@ -241,12 +241,24 @@ class ProjectChats(unittest.TestCase):
             with patch.multiple(sync, PREFS=prefs, DAILY=home, ROOT=home / "inbox", CLI="unused.exe"), \
                     patch.object(assistant.service, "INBOX_MARKER", marker), patch.dict(os.environ, {}), \
                     patch.object(assistant, "dt") as clock, patch.object(assistant, "classify") as classify:
-                for minute in (0, 1, 4, 5):
-                    clock.datetime.now.return_value = self.start + dt.timedelta(minutes=minute)
+                for tick in ticks:
+                    clock.datetime.now.return_value = tick
                     assistant.run(scheduled=True)
                 classify.assert_not_called()
+
+    def test_private_schedule_uses_configured_minutes(self):
+        self.run_scheduled_ticks(self.start + dt.timedelta(minutes=m) for m in (0, 1, 4, 5))
         self.assertEqual([end for scope, _, end in self.calls if scope == "p2p"],
                          [self.start, self.start + dt.timedelta(minutes=5)])
+
+    def test_one_minute_schedule_tolerates_jitter_but_skips_same_minute_repeats(self):
+        self.config.update(private_minutes=1, project_minutes=1)
+        ticks = [self.start + dt.timedelta(seconds=s) for s in (12.8, 72.3, 75)]
+        self.run_scheduled_ticks(ticks)
+        for scope in ("p2p", "oc_test", "group"):
+            with self.subTest(scope=scope):
+                self.assertEqual([end for kind, _, end in self.calls if kind == scope],
+                                 ticks if scope == "group" else ticks[:2])
 
     def test_failure_keeps_only_failed_chat_cursor(self):
         self.config["project_chats"]["oc_two"] = "Other"
