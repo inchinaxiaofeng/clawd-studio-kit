@@ -72,7 +72,7 @@ class AssistantTest(unittest.TestCase):
 
     def test_fail_closed_and_retry(self):
         with patch.object(sync,"call",return_value=self.auth), \
-                patch.object(sync,"search",side_effect=[[self.msg],[],[],[]]), \
+                patch.object(sync,"search",side_effect=[[self.msg],[],[],[],[]]), \
                 patch.object(assistant,"classify",side_effect=[[dict(self.task,index=1)],[self.task]]):
             with self.assertRaises(RuntimeError):
                 assistant.run(True)
@@ -99,6 +99,34 @@ class AssistantTest(unittest.TestCase):
             assistant.configure(False)
             schedule.assert_called_with(False,inbox=True)
             self.assertFalse(assistant.status()["enabled"])
+
+    def test_later_mention_survives_bad_link_and_failed_private_review(self):
+        private=dict(self.msg, chat_type="p2p",message_id="om_private")
+        broken=dict(self.msg,message_id="om_unlinked",message_app_link="")
+        with patch.object(sync,"call",return_value=self.auth), \
+                patch.object(sync,"search",side_effect=[[],[private],[broken,self.msg]]), \
+                patch.object(assistant,"classify",side_effect=[ValueError(),[self.task]]) as ai:
+            with self.assertRaises(RuntimeError):
+                assistant.run(True)
+            assistant.run(True)
+            self.assertEqual(ai.call_args.args[0][0]["id"],"om_test")
+            self.assertEqual(assistant.status()["last_run"]["skipped_links"],1)
+            self.assertEqual(list(assistant.load()["pending"]),["om_private"])
+            self.assertEqual(list(assistant.load()["items"]),["om_test"])
+
+    def test_removed_mention_does_not_resubmit_content(self):
+        edited=dict(self.msg, mentions=[], content="removed")
+        with patch.object(sync,"call",side_effect=[self.auth,self.auth,dict(messages=[edited])]), \
+                patch.object(sync,"search",side_effect=[[self.msg],[],[],[]]), \
+                patch.object(assistant,"classify",return_value=[self.task]) as ai:
+            assistant.run()
+            state=assistant.load()
+            state["wide"]=0
+            sync.dump("state.json",state)
+            assistant.run()
+            ai.assert_called_once()
+            self.assertTrue(assistant.load()["items"]["om_test"]["withdrawn"])
+            self.assertNotIn("removed",str(assistant.load()))
 
     def test_reject_unsafe_task_and_duplicate_results(self):
         message=dict(id="x",version="1")

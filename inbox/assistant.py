@@ -122,6 +122,22 @@ def load():
     return dict(index={}, pending={}, items={})
 
 
+def next_batch(state, scheduled, now):
+    # A failing batch must not prevent collecting or classifying later mentions.
+    retry = state.get("review_retry", {})
+    waiting = state["pending"]
+    keys = sorted(waiting, key=lambda k: not waiting[k].get("mention"))
+    ready = {}
+    for key in keys:
+        delay = retry.get(key, {})
+        if scheduled and delay.get("version") == waiting[key]["version"] and delay.get("after", 0) > now:
+            continue
+        ready[key] = waiting[key]
+        if len(ready) == 16:
+            break
+    return sync.pending(dict(state, pending=ready), 16)
+
+
 def configure(enable, watch=False):
     prefs = sync.preferences(sync.PREFS)
     if enable:
@@ -153,39 +169,54 @@ def run(scheduled=False):
     sync.ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     with sync.inbox_lock():
         last = sync.ROOT / "last-run.json"
-        if scheduled and last.exists():
-            previous = json.loads(last.read_text(encoding="utf-8"))
-            if not previous.get("ok") and dt.datetime.now().timestamp() < previous.get("retry_after", 0):
-                return
+        previous = json.loads(last.read_text(encoding="utf-8")) if last.exists() else {}
+        if scheduled and previous.get("stage") == "read" and dt.datetime.now().timestamp() < previous.get("retry_after", 0):
+            return
         state = load()
         stage = "read"
         try:
             now = dt.datetime.now(sync.TZ)
             fast = scheduled and 0 <= now.timestamp() - state.get("last", 0) < 3600
             sync.collect(state, now, text_only=True, mentions_only=fast)
-            if not fast or state["pending"]:
+            stage = "deliver"
+            if not fast or state["pending"] or previous.get("stage") == "deliver":
                 sync.publish(state)
                 # Hide stale versions while their revised text is being reviewed.
                 sync.deliver()
             else:
                 sync.dump("state.json", state)
             count = 0
-            stage = "review"
             while state["pending"]:
                 if scheduled and not service.INBOX_MARKER.exists():
                     return
-                batch = sync.pending(state, 16)
+                batch = next_batch(state, scheduled, now.timestamp())
+                if not batch:
+                    break
+                stage = "review"
                 answers = classify(batch)
-                sync.submit(state, review(batch, answers))
+                # Validate a whole batch on a copy before consuming any pending row.
+                updated = dict(state, items=dict(state["items"]), pending=dict(state["pending"]))
+                sync.submit(updated, review(batch, answers))
+                state = updated
+                for item in batch:
+                    state.get("review_retry", {}).pop(item["id"], None)
                 count += len(batch)
+                stage = "deliver"
                 sync.publish(state)
                 sync.deliver()
+                if scheduled:
+                    break  # Return to collection before draining another large batch.
             sync.dump("last-run.json", {"ok": True, "time": now.timestamp(), "reviewed": count,
-                                        "mentions_only": fast})
+                                        "skipped_links": state.get("skipped_links", 0), "mentions_only": fast})
         except Exception as exc:
             # Keep the last good feed. Never include CLI output, prompts or
             # malformed model text in logs, even when a batch fails validation.
             stamp = dt.datetime.now().timestamp()
+            if stage == "review":
+                retry = state.setdefault("review_retry", {})
+                for item in batch:
+                    retry[item["id"]] = dict(version=item["version"], after=stamp + 900)
+                sync.dump("state.json", state)
             sync.dump("last-run.json", {"ok": False, "time": stamp, "stage": stage,
                                         "retry_after": stamp + (300 if stage == "read" else 900),
                                         "error": type(exc).__name__})

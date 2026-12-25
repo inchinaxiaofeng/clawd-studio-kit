@@ -131,6 +131,20 @@ def ingest(state,m,me,now):
     state['index'][key]=dict(version=version,origin=origin,link=link,seen=now.timestamp())
     state['pending'][key]=dict(text=body[:3400],edited=bool(old) or bool(m.get('updated')),
                                version=version,origin=origin,image_count=len(image_keys(body)))
+    if m.get('chat_type')=='group':
+        state['pending'][key]['mention']=True
+
+
+def ingest_text(state, message, me, now):
+    if not eligible_text(message, me):
+        return
+    old=state['index'].get(message['message_id'],{})
+    link=message.get('message_app_link')
+    if not old.get('link') and (not isinstance(link,str) or not LINK.fullmatch(link)):
+        # A missing deep link must not roll back unrelated mentions on this page.
+        state['skipped_links']=state.get('skipped_links',0)+1
+        return
+    ingest(state,message,me,now)
 
 def eligible_text(message, me):
     """The scheduled reviewer never opens attachments or processes @all."""
@@ -154,13 +168,14 @@ def collect(state,now, *, text_only=False, mentions_only=False):
     if not me or state.setdefault('account',digest(me))!=digest(me):
         raise ValueError('帐号变化，停止混用收件箱')
     last=state.get('last',0)
+    if text_only:
+        state['skipped_links']=0
     if mentions_only and last:
         # A short overlap covers indexing lag. Do not advance the private-chat
         # watermark or repeat the full history sweep on every minute tick.
         start=max(state.get('first',0), min(state.get('mentions_at',last)-60, now.timestamp()-300))
         for m in search('group',dt.datetime.fromtimestamp(start,TZ),now):
-            if eligible_text(m,me):
-                ingest(state,m,me,now)
+            ingest_text(state,m,me,now)
         state['mentions_at']=now.timestamp()
         return
     weekly=bool(last and now.timestamp()-state.get('weekly',0)>=604800)
@@ -179,9 +194,10 @@ def collect(state,now, *, text_only=False, mentions_only=False):
         stop=min(cursor+dt.timedelta(days=3),now)
         for kind in (['group','p2p'] if text_only else ['p2p','group']):
             for m in search(kind,cursor,stop):
-                if text_only and not eligible_text(m,me):
-                    continue
-                ingest(state,m,me,now)
+                if text_only:
+                    ingest_text(state,m,me,now)
+                else:
+                    ingest(state,m,me,now)
                 found.add(m['message_id'])
         cursor=stop
     # An edit can remove the @mention. Re-read known IDs even if search no longer returns them.
@@ -196,10 +212,21 @@ def collect(state,now, *, text_only=False, mentions_only=False):
         got=set()
         for m in result['messages']:
             if m['message_id'] in part:
-                if text_only and not m.get('deleted'):
+                if text_only:
                     # A lookup by ID doesn't prove that an edited message still
-                    # mentions the user. Only the filtered search can submit it.
-                    got.add(m['message_id'])
+                    # mentions the user. Retire stale suggestions without
+                    # submitting the new text or touching any accepted task.
+                    key=m['message_id']
+                    text=m.get('content')
+                    old=state['index'].get(key,{})
+                    if m.get('deleted') or (isinstance(text,str) and text and digest(text)!=old.get('version')):
+                        state['pending'].pop(key,None)
+                        state.get('review_retry',{}).pop(key,None)
+                        old.pop('version',None)
+                        for source,item in state['items'].items():
+                            if source.partition('.')[0]==key:
+                                item['withdrawn']=True
+                    got.add(key)
                     continue
                 ingest(state,m,me,now)
                 got.add(m['message_id'])
