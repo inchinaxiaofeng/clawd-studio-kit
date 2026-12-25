@@ -100,8 +100,13 @@ class InboxAPI(unittest.TestCase):
         task, = state["todos"]
         self.assertEqual((task["title"], task["priority"], task["inbox_due"]),
                          (self.item["title"], "P0", self.item["due"]))
+        self.assertEqual(task["inbox_url"], self.item["link"])
+        self.assertNotIn("inbox_url", self.db.list_today_tasks()[0])
+        for key in ("source", "version", "origin", "note", "text"):
+            self.assertNotIn(key, task)
         report = self.db.DAILY_DIR / (self.db.today_str() + ".md")
         markdown = report.read_text(encoding="utf-8")
+        self.assertNotIn(self.item["link"], markdown)
         self.assertIn(self.item["due"], markdown)
         self.assertNotIn(self.item["origin"], markdown)
         self.assertNotIn(self.item["text"], markdown)
@@ -111,21 +116,74 @@ class InboxAPI(unittest.TestCase):
         self.assertEqual(self.db.due_state(task, datetime(2030, 8, 20, 16, 31)), "normal")
         self.assertEqual(self.db.due_state(task, datetime(2030, 8, 21, 16, 20)), "soon")
         self.assertEqual(self.db.due_state(task, datetime(2030, 8, 21, 16, 31)), "overdue")
-        revised = dict(self.item, version="b"*24, title="更新月报", due="2030-08-23")
+        thread = ("https://applink.feishu.cn/client/thread/open?open_chat_id=oc_demo&open_thread_id=omt_thread"
+                  "&openchatid=oc_demo&openthreadid=omt_thread&thread_position=73")
+        revised = dict(self.item, version="b"*24, title="更新月报", due="2030-08-23", link=thread)
         self.publish(revised)
         self.assertEqual(self.request()["inbox"][0]["previous"], task["title"])
+        self.assertEqual(self.request()["todos"][0]["inbox_url"], self.item["link"])
         self.request("accept", status=409)
         self.request("accept", dict(self.ref, version=revised["version"]))
         updated, = self.request()["todos"]
         self.assertEqual((updated["id"], updated["title"], updated["inbox_due"]),
                          (task["id"], revised["title"], revised["due"]))
+        self.assertEqual(updated["inbox_url"], thread)
         self.db.update_task(task["id"], "手工更新", "P2", "09:00", False)
         self.assertNotIn("inbox_due", self.request()["todos"][0])
+        self.assertEqual(self.request()["todos"][0]["inbox_url"], thread)
         self.db.update_task(task["id"], "手工更新", "P2", "", False)
         self.assertNotIn("inbox_due", self.request()["todos"][0])
         self.publish(dict(revised, version="c"*24, withdrawn=True))
         self.assertEqual(self.request()["inbox"], [])
         self.assertEqual(self.request()["todos"][0]["title"], "手工更新")
+
+    def test_accepted_link_survives_rollover_completion_and_feed_removal_only_on_local_hud(self):
+        self.publish(dict(self.item, due=""))
+        self.request("accept")
+        self.feed.unlink()
+        task, = self.request()["todos"]
+        self.assertNotIn("inbox_due", task)
+        with self.db.transaction() as cn:
+            cn.execute("UPDATE tasks SET task_date='2001-01-01' WHERE id=?", (task["id"],))
+        task, = self.request()["todos"]
+        self.assertEqual(task["task_date"], self.db.today_str())
+        self.assertEqual(task["inbox_url"], self.item["link"])
+        self.db.toggle_task(task["id"])
+        task, = self.request()["todos"]
+        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["inbox_url"], self.item["link"])
+        for headers in ({"Host": "example.org"}, {"Origin": "https://elsewhere.invalid"},
+                        {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site"}):
+            self.assertNotIn("inbox_url", self.request(**headers)["todos"][0])
+        self.db.delete_task(task["id"])
+        self.db.add_task(task["title"])
+        self.assertNotIn("inbox_url", self.request()["todos"][0])
+
+    def test_missing_or_untrusted_saved_sources_leave_ordinary_todos(self):
+        self.db.add_task("手工待办")
+        self.assertNotIn("inbox_url", self.request()["todos"][0])
+        self.publish(self.item)
+        self.request("accept")
+        self.feed.unlink()
+        def check_unlinked():
+            todos = self.request()["todos"]
+            self.assertEqual(len(todos), 2)
+            self.assertTrue(all("inbox_url" not in row for row in todos))
+        for url in (None, "file:///folder", self.item["link"] + "&redirect=x",
+                    self.item["link"] + "\n", self.item["link"] + "１", self.item["link"] + "2"*2048,
+                    "https://applink.feishu.cn/client/thread/open?open_chat_id=oc_a&open_thread_id=omt_x"
+                    "&openchatid=oc_b&openthreadid=omt_x&thread_position=1"):
+            with self.db.transaction() as cn:
+                cn.execute("UPDATE desk_urls SET url=?", (url,))
+            check_unlinked()
+        for source in ("board_legacy", "om_bad source"):
+            with self.db.transaction() as cn:
+                cn.execute("UPDATE desk_link SET source=?", (source,))
+                cn.execute("UPDATE desk_urls SET source=?, url=?", (source, self.item["link"]))
+            check_unlinked()
+        with self.db.transaction() as cn:
+            cn.execute("DROP TABLE desk_urls")
+        check_unlinked()
 
     def test_no_duplicate_or_stale_writes(self):
         self.publish(self.item)
