@@ -45,7 +45,7 @@ python -X utf8 .\windows.py install --schedule
 - 在 [Codex 设置的 Hooks 页](https://developers.openai.com/codex/hooks/)、输入框旁的「Review hooks」或 CLI 的 `/hooks` 中查找用户级 `hooks.json`。如果列表只显示事件，展开 `SessionStart` 等事件的 Python 命令，核对末尾的 `session-tracker.py" --source codex`。同一脚本还对应 `UserPromptSubmit`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。审核并信任这六条后，在新会话中验证面板更新。
 - 已有 Claude Code 用户目录时，安装器在 `~/.claude/settings.json` 合并 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)，支持 `CLAUDE_CONFIG_DIR`。可用 `install --claude` 显式安装，或 `install --no-claude` 移除本工具注册的 Claude 事件。安装后新开或恢复会话，发送一次任务，可在 `/hooks` 核对。不会扫描 Claude 历史对话。追踪程序在本机记录短提示和状态，不批准任何操作，也不会将 Claude 对话加入自动日报。部分旧版客户端在中断后要等空闲通知或退出才会更新。
 - `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。Windows 原生灵动岛见 [GlassIsland 的 Windows 分支](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows)。命令行会话可在灵动岛中右键复制恢复命令。按项目名匹配窗口时，若标题未包含项目名或系统拒绝切换前台，仍可标为已读。
-- 可选的 [Windows 飞书待确认收件箱](inbox/README.md#Windows-飞书待确认收件箱) 默认关闭。另行授权并启用后，可每分钟检查直接提及、每小时检查私聊，使用 Codex 生成候选，仅在本人确认后加入待办。
+- 可选的 [Windows 飞书待确认收件箱](inbox/README.md#Windows-飞书待确认收件箱) 默认关闭。授权并启用后，每分钟检查直接提及，按配置整理私聊和[选定项目群](inbox/README.md#选择项目群)中的文字。Codex 生成候选，仅在本人确认后加入待办。
 - `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
 - 升级时先执行 `agy-stop`，拉取代码后重新安装，再执行 `agy-start`。如需清理已识别的后台会话缓存，运行 `python -X utf8 "$HOME\.gemini\config\scripts\session-tracker.py" --sync`。
 

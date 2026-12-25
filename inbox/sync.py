@@ -1,4 +1,4 @@
-"""Read only inbound P2P and directly mentioned group messages. No chat writes."""
+"""Read inbound P2P, direct mentions and opted-in project chats. No chat writes."""
 from pathlib import Path
 import datetime as dt
 import argparse
@@ -43,7 +43,8 @@ def configure_stdio():
 
 def preferences(path):
     defaults = dict(lark_cli='lark-cli', first_days=3, feishu_enabled=False,
-                    feishu_images=False, history_page='')
+                    feishu_images=False, history_page='', project_chats={},
+                    private_minutes=60, project_minutes=5)
     values = json.loads(path.read_text(encoding='utf-8-sig')) if path and path.exists() else {}
     if not isinstance(values, dict) or any(k not in defaults or type(v) is not type(defaults[k])
                                            for k, v in values.items()):
@@ -51,6 +52,12 @@ def preferences(path):
     config = {**defaults, **values}
     if not 1 <= config['first_days'] <= 30:
         raise ValueError('首次回看天数范围为 1–30')
+    if not all(1 <= config[key] <= 1440 for key in ('private_minutes','project_minutes')):
+        raise ValueError('检查间隔需在 1–1440 分钟内')
+    for chat_id, label in config['project_chats'].items():
+        if not re.fullmatch(r'oc_[\w-]{1,128}',chat_id,re.ASCII) or not isinstance(label,str) or not (
+                label.isprintable() and 1 <= len(label.strip()) <= 45):
+            raise ValueError('请用有效的飞书群 ID 和项目简称配置 project_chats')
     for key in ('lark_cli', 'history_page'):
         config[key] = os.path.expanduser(config[key])
     return config
@@ -80,15 +87,21 @@ def call(*args):
         raise RuntimeError('飞书返回错误')
     return doc.get('data',doc)
 
-def search(kind,start,end):
-    extra=['--is-at-me'] if kind=='group' else []
+def search(kind,start,end,*,chat_id=None):
+    if chat_id is not None:
+        if kind!='group' or not re.fullmatch(r'oc_[\w-]{1,128}',chat_id,re.ASCII):
+            raise ValueError('无效的群聊范围')
+        filters=['--chat-id',chat_id]
+    else:
+        filters=['--is-at-me'] if kind=='group' else []
+    page=[]
     tokens=set()
     while True:
         data=call('im','+messages-search','--as','user','--chat-type',kind,'--sender-type','user',
                   '--start',start.isoformat(timespec='seconds'),'--end',end.isoformat(timespec='seconds'),
-                  '--page-size','50','--no-reactions','--format','json',*extra)
+                  '--page-size','50','--no-reactions','--format','json',*filters,*page)
         for m in data['messages']:
-            if m['chat_type']==kind:
+            if m['chat_type']==kind and (chat_id is None or m.get('chat_id')==chat_id):
                 yield m
         if not data.get('has_more'):
             break
@@ -96,13 +109,12 @@ def search(kind,start,end):
         if not token or token in tokens or len(tokens)>=100:
             raise RuntimeError('分页未完成')
         tokens.add(token)
-        extra=extra[:1] if kind=='group' else []
-        extra+=['--page-token',token]
+        page=['--page-token',token]
 
 def digest(s):
     return hashlib.sha256(s.encode()).hexdigest()[:24]
 
-def ingest(state,m,me,now):
+def ingest(state,m,me,now,*,project_chat=None):
     key=m['message_id']
     if not re.fullmatch('om_[A-Za-z0-9_-]+',key):
         return
@@ -119,6 +131,11 @@ def ingest(state,m,me,now):
         return
     version=digest(body)
     if old.get('version')==version:
+        if not project_chat and m.get('chat_type')=='group' and key in state['pending']:
+            # The direct-mention search may have indexed this message later.
+            old.pop('project_chat',None)
+            state['pending'][key].pop('project_chat',None)
+            state['pending'][key]['mention']=True
         return
     link=m.get('message_app_link','') or old.get('link','')
     if not LINK.fullmatch(link):
@@ -131,11 +148,20 @@ def ingest(state,m,me,now):
     state['index'][key]=dict(version=version,origin=origin,link=link,seen=now.timestamp())
     state['pending'][key]=dict(text=body[:3400],edited=bool(old) or bool(m.get('updated')),
                                version=version,origin=origin,image_count=len(image_keys(body)))
-    if m.get('chat_type')=='group':
+    if m.get('chat_id'):
+        state['index'][key]['context']=digest(m['chat_id'])
+        state['pending'][key]['context']=state['index'][key]['context']
+    if project_chat:
+        state['pending'][key]['project_chat']=project_chat
+        state['index'][key]['project_chat']=project_chat
+    elif m.get('chat_type')=='group':
         state['pending'][key]['mention']=True
 
 
-def ingest_text(state, message, me, now):
+def ingest_text(state, message, me, now, *, project_chat=None):
+    if project_chat is not None and (project_chat not in CONFIG['project_chats'] or
+            message.get('chat_type')!='group' or message.get('chat_id')!=project_chat):
+        return
     if not eligible_text(message, me):
         return
     old=state['index'].get(message['message_id'],{})
@@ -144,16 +170,21 @@ def ingest_text(state, message, me, now):
         # A missing deep link must not roll back unrelated mentions on this page.
         state['skipped_links']=state.get('skipped_links',0)+1
         return
-    ingest(state,message,me,now)
+    if project_chat and me in mention_ids(message):
+        project_chat=None
+    ingest(state,message,me,now,project_chat=project_chat)
+
+
+def mention_ids(message):
+    ids=[m.get('id') for m in message.get('mentions') or [] if isinstance(m,dict)]
+    return [v.get('open_id') if isinstance(v,dict) else v for v in ids]
 
 def eligible_text(message, me):
     """The scheduled reviewer never opens attachments or processes @all."""
     if message.get('msg_type', 'text') not in ('text','post'):
         return False
     if message.get('chat_type') == 'group':
-        mentions = message.get('mentions') or []
-        ids = [m.get('id') for m in mentions if isinstance(m, dict)]
-        ids = [v.get('open_id') if isinstance(v, dict) else v for v in ids]
+        ids = mention_ids(message)
         if 'all' in ids or (ids and me not in ids):
             return False
         # Older +messages-search versions omit the mentions array. The
@@ -163,7 +194,45 @@ def eligible_text(message, me):
     return True
 
 
-def collect(state,now, *, text_only=False, mentions_only=False):
+def collect_projects(state,me,now,found,*,force=False):
+    """Maintain a separate cursor per approved group. Never broaden a failed search."""
+    allowed=CONFIG['project_chats']
+    cursors=state.setdefault('project_cursors',{})
+    for chat in set(cursors)-set(allowed):
+        del cursors[chat]
+    for key,item in list(state['pending'].items()):
+        if item.get('project_chat') and item['project_chat'] not in allowed:
+            del state['pending'][key]
+            state.get('review_retry',{}).pop(key,None)
+            state['index'].pop(key,None)
+    state['projects_checked']=state['project_errors']=0
+    for chat in allowed:
+        pos=cursors.setdefault(chat,{'first':now.timestamp()-86400})
+        last=pos.get('last',0)
+        if not force and now.timestamp()-pos.get('attempt',0)<60*CONFIG['project_minutes']:
+            continue
+        pos['attempt']=now.timestamp()
+        cursor=dt.datetime.fromtimestamp(max(pos['first'],last-300),TZ)
+        try:
+            while cursor<now:
+                end=min(cursor+dt.timedelta(days=1),now)
+                # Resolve all pages before advancing the cursor. A partial
+                # response can safely be replayed by ID and content version.
+                for message in search('group',cursor,end,chat_id=chat):
+                    if message.get('chat_id')!=chat:
+                        continue
+                    ingest_text(state,message,me,now,project_chat=chat)
+                    found.add(message['message_id'])
+                cursor=end
+            pos['last']=now.timestamp()
+            pos.pop('failed',None)
+            state['projects_checked']+=1
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyError, TypeError):
+            pos['failed']=True
+            state['project_errors']+=1
+
+
+def collect(state,now, *, text_only=False, mentions_only=False, force_projects=False):
     me=call('auth','status','--json')['identities']['user']['openId']
     if not me or state.setdefault('account',digest(me))!=digest(me):
         raise ValueError('帐号变化，停止混用收件箱')
@@ -177,11 +246,13 @@ def collect(state,now, *, text_only=False, mentions_only=False):
         for m in search('group',dt.datetime.fromtimestamp(start,TZ),now):
             ingest_text(state,m,me,now)
         state['mentions_at']=now.timestamp()
+        collect_projects(state,me,now,set(),force=force_projects)
         return
     weekly=bool(last and now.timestamp()-state.get('weekly',0)>=604800)
     wide=weekly or now.timestamp()-state.get('wide',0)>=14400
     daily=not last or now.timestamp()-state.get('daily',0)>=86400
-    start=now-dt.timedelta(days=14 if weekly else 3) if wide else now-dt.timedelta(minutes=45)
+    overlap=min(45,CONFIG['private_minutes']) if text_only else 45
+    start=now-dt.timedelta(days=14 if weekly else 3) if wide else now-dt.timedelta(minutes=overlap)
     if not last:
         start=now-dt.timedelta(days=CONFIG['first_days'])
     if last:
@@ -200,10 +271,14 @@ def collect(state,now, *, text_only=False, mentions_only=False):
                     ingest(state,m,me,now)
                 found.add(m['message_id'])
         cursor=stop
+    if text_only:
+        collect_projects(state,me,now,found,force=force_projects)
     # An edit can remove the @mention. Re-read known IDs even if search no longer returns them.
     targets={k for k,v in state['index'].items() if wide and v['seen']>=start.timestamp()}
     if daily:
         targets.update(k.partition('.')[0] for k in state['items'])
+    targets={k for k in targets if not state['index'].get(k,{}).get('project_chat') or
+             state['index'][k]['project_chat'] in CONFIG['project_chats']}
     targets=sorted(targets-found)
     missing=0
     for i in range(0,len(targets),50):
@@ -330,7 +405,12 @@ def pending(state,n):
     for k,p in list(state['pending'].items())[:n]:
         previous=[dict(slot=key.partition('.')[2] or '0',title=r['title'],due=r['due'],project=r['project'])
                   for key,r in state['items'].items() if key.partition('.')[0]==k]
-        related=[r['title'] for r in state['items'].values() if r['origin'].split(' · ')[:2]==p['origin'].split(' · ')[:2] and not r.get('withdrawn')]
+        def same_chat(source,row):
+            context=state['index'].get(source.partition('.')[0],{}).get('context')
+            if context and p.get('context'):
+                return context==p['context']
+            return row['origin'].split(' · ')[:2]==p['origin'].split(' · ')[:2]
+        related=[r['title'] for source,r in state['items'].items() if same_chat(source,r) and not r.get('withdrawn')]
         row=dict(id=k,previous=previous,related=related[-8:],**p)
         row.setdefault('image_count',len(image_keys(p['text'])))
         row['images_enabled']=CONFIG['feishu_images']
@@ -360,6 +440,8 @@ def submit(state,rows):
                 dt.datetime.strptime(due,'%Y-%m-%d' if len(due)==10 else '%Y-%m-%d %H:%M')
             revised[source]=dict(source=source,version=m['version'],origin=m['origin'],link=state['index'][key]['link'],
                                  title=title,level=level,due=due,project=t.get('project','')[:45],note=t.get('note','')[:450])
+            if m.get('project_chat') in CONFIG['project_chats']:
+                revised[source]['project']=CONFIG['project_chats'][m['project_chat']].strip()
         # A withdrawn request never silently closes an accepted task.
         for source in old.keys()-revised.keys():
             revised[source]=dict(old[source],version=m['version'],withdrawn=True,
