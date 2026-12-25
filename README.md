@@ -41,7 +41,8 @@ python -X utf8 .\windows.py install --schedule
 
 - 加上 `--schedule` 会为当前用户注册每天 **17:00** 的自动日报，仅在登录期间运行。电脑需要开机且处于唤醒状态。首次安装省略该参数则只手动生成。升级会保留已有计划。
 - 安装器将命令目录追加到用户 PATH，重开终端即可运行 `agy-start`、`agy-stop`、`agy-board`、`todo` 和 `clawd-daily-recap`。可用 `--no-path` 跳过 PATH 修改。脚本安装在 `$HOME\.gemini\config\scripts`，配置在 `$HOME\.config\clawd-studio`。
-- 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。在 [Codex 的 Hook 设置](https://developers.openai.com/codex/hooks/) 或 CLI 的 `/hooks` 中审核并信任指向 `session-tracker.py` 的命令，再打开新会话。安装器不会替你授予信任。
+- 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。安装器不会替你授予信任。
+- 在 [Codex 设置的 Hooks 页](https://developers.openai.com/codex/hooks/)、输入框旁的「Review hooks」或 CLI 的 `/hooks` 中查找用户级 `hooks.json`。如果列表只显示事件，展开 `SessionStart` 等事件的 Python 命令，核对末尾的 `session-tracker.py" --source codex`。同一脚本还对应 `UserPromptSubmit`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。审核并信任这六条后，在新会话中验证面板更新。
 - `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。点击会话时按项目名匹配窗口标题，标题未包含项目名或系统拒绝切换前台时仍可标为已读。Clawd Float 原生灵动岛仅支持 macOS。
 - `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
 - 升级时先执行 `agy-stop`，拉取代码后重新安装，再执行 `agy-start`。如需清理已识别的后台会话缓存，运行 `python -X utf8 "$HOME\.gemini\config\scripts\session-tracker.py" --sync`。

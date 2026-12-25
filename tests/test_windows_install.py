@@ -85,6 +85,25 @@ class WindowsInstall(unittest.TestCase):
         self.assertFalse((self.agy.parent / "scripts/session-tracker.py").exists())
         self.uninstall()
 
+    def test_upgrade_old_codex_hooks_without_duplicates_or_removing_custom_hooks(self):
+        self.install()
+        data = json.loads(self.codex.read_bytes())
+        for groups in data["hooks"].values():
+            old = groups[-1]["hooks"][0]
+            old.pop("statusMessage")
+            old["timeout"] = 5
+        self.codex.write_text(json.dumps(data), encoding="utf-8")
+        self.install()
+        hooks = json.loads(self.codex.read_bytes())["hooks"]
+        self.assertEqual(len(hooks), 6)
+        for event, groups in hooks.items():
+            self.assertEqual(groups[:-1], self.existing["hooks"].get(event, []))
+            action = groups[-1]["hooks"][0]
+            self.assertEqual(action["statusMessage"], "Clawd Studio · session-tracker.py")
+            self.assertEqual(action["timeout"], 3 if event in ("SessionEnd", "Interrupt") else 5)
+        self.uninstall()
+        self.assertEqual(json.loads(self.codex.read_bytes()), self.existing)
+
     def test_preflight_preserves_invalid_json_and_user_commands(self):
         self.codex.write_bytes(b"{")
         self.install(ok=False)

@@ -77,6 +77,15 @@ def agy_hooks(command):
     }
 
 
+def codex_group(command, event, *, legacy=False):
+    handler = {"type": "command", "command": command + " --source codex", "timeout": 5}
+    if not legacy:
+        handler["statusMessage"] = "Clawd Studio · session-tracker.py"
+        if event in ("SessionEnd", "Interrupt"):
+            handler["timeout"] = 3
+    return {"hooks": [handler]}
+
+
 def hook_updates(previous, command):
     """Replace only our own groups. Invalid files abort before installation."""
     changes = {}
@@ -100,18 +109,19 @@ def hook_updates(previous, command):
             groups = hooks.get(event, [])
             if not isinstance(groups, list):
                 raise ValueError(f"请检查 {event} 列表 {CODEX}")
+            updated = groups.copy()
             if previous:
-                old = {"hooks": [{"type": "command", "command": previous + " --source codex", "timeout": 5}]}
-                if old in groups:
-                    groups.remove(old)
-                    changed = True
-                    if not groups:
-                        hooks.pop(event)
-            if command:
-                groups.append({"hooks": [{"type": "command", "command": command + " --source codex", "timeout": 5}]})
-                hooks[event] = groups
+                owned = (codex_group(previous, event), codex_group(previous, event, legacy=True))
+                updated = [group for group in updated if group not in owned]
+            if command and codex_group(command, event) not in updated:
+                updated.append(codex_group(command, event))
+            if updated != groups:
+                if updated:
+                    hooks[event] = updated
+                else:
+                    hooks.pop(event)
                 changed = True
-        if changed:
+        if changed or command:
             changes[CODEX] = data
     return changes
 
@@ -194,7 +204,8 @@ def install(args):
     print("命令目录", BIN)
     print("日报目录", daily)
     if CODEX in hooks:
-        print("请在 Codex 的 /hooks 或设置中审核会话跟踪器。")
+        print("请在 Codex 设置的 Hooks 页或 CLI 的 /hooks 中审核 6 条用户级 Python 命令。")
+        print('核对命令末尾为 session-tracker.py" --source codex，来源为', CODEX)
     if args.schedule:
         service.schedule(True)
     print(f'安装完成。新终端运行 agy-start，或在 PowerShell 运行 & "{BIN / "agy-start.cmd"}"')
