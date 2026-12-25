@@ -23,7 +23,9 @@
 
 ## 单独试用
 
-先运行 `python3 -B -m unittest discover -s inbox`。测试使用临时目录、模拟 CLI 和真实的 Kit 建表逻辑，不需要飞书账号。图片预览测试在没有 macOS sips 的系统上跳过。
+Windows 请在仓库根目录使用 `python -X utf8` 代替 `python3`，已安装的命令可直接用 `todo`。在 PowerShell 中运行 `'{}' | python -IB -X utf8 .\inbox\desk.py` 可生成本地检索页。开启飞书同步前，确认 `lark-cli` 可用。仅开启图片读取时才会调用系统的 Windows PowerShell 和 .NET 生成预览。
+
+先运行 `python3 -B -m unittest discover -s inbox`。测试使用临时目录、模拟 CLI 和真实的 Kit 建表逻辑，不需要飞书账号。图片预览测试在 Windows 和配备 sips 的 macOS 上运行。
 
 已有 Kit 用户可先通过原有待办功能初始化数据库。运行下列命令可生成本地检索页，查看当前任务和完成历史。首次运行前建议备份待办库。
 

@@ -22,10 +22,11 @@ class Archive(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.addCleanup(setattr, sys, 'path', sys.path[:])
-        with patch.dict(os.environ, HOME=temp.name, CLAWD_DAILY_DIR=temp.name), patch.dict(sys.modules):
+        with patch.dict(os.environ, HOME=temp.name, USERPROFILE=temp.name, CLAWD_DAILY_DIR=temp.name), patch.dict(sys.modules):
             sys.modules.pop('clawd_daily_db', None)
             hud = runpy.run_path(str(SCRIPTS / 'agy-hud-web'))
         self.assertEqual(hud['db'].DAILY_DIR, self.root)
+        self.archive = hud['clawd_reports']
         server = ThreadingHTTPServer(('127.0.0.1', 0), hud['Handler'])
         self.base = f'http://127.0.0.1:{server.server_port}'
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -53,9 +54,9 @@ class Archive(unittest.TestCase):
         html = self.root / '2026-10-01.html'
         html.write_text("""<h1>A &amp; B</h1>
             <div class="out-card"><span class="ws-chip">Engine</span><div class="out-title">Ready</div></div>
-            <svg><title>Codex | Engine | 12:01-13:00 (5 条记录)</title></svg>""")
-        (self.root / '2026-10-01.md').write_text('中文记录')
-        (self.root / '2026-09-30.md').write_text('手记')
+            <svg><title>Codex | Engine | 12:01-13:00 (5 条记录)</title></svg>""", encoding='utf-8')
+        (self.root / '2026-10-01.md').write_text('中文记录', encoding='utf-8')
+        (self.root / '2026-09-30.md').write_text('手记', encoding='utf-8')
         rows = json.loads(self.get('/api/reports'))['reports']
         self.assertEqual([r['day'] for r in rows], ['2026-10-01', '2026-09-30'])
         self.assertEqual(rows[0]['title'], 'A & B')
@@ -71,10 +72,31 @@ class Archive(unittest.TestCase):
         fresh.replace(html)
         self.assertEqual(json.loads(self.get('/api/reports'))['reports'][0]['title'], 'Updated')
 
-    def test_only_regular_dated_files_and_isolated_originals(self):
+    def test_file_replaced_between_inspection_and_open(self):
+        report = self.root / '2026-01-01.html'
+        report.write_text('public')
+        private = self.root / 'private.txt'
+        private.write_text('private')
+        before = report.lstat()
+        private.replace(report)
+        with patch.object(Path, 'lstat', return_value=before):
+            with self.assertRaises(FileNotFoundError):
+                self.archive.read(report)
+
+    def test_symlink_not_in_archive(self):
         secret = self.root / 'private.txt'
         secret.write_text('private')
-        (self.root / '2026-01-01.html').symlink_to(secret)
+        try:
+            (self.root / '2026-01-01.html').symlink_to(secret)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) != 1314:
+                raise
+            self.skipTest('Windows requires Developer Mode or the create symbolic links privilege')
+        self.assertEqual(json.loads(self.get('/api/reports'))['reports'], [])
+        self.get('/reports/2026-01-01.html', 404)
+
+    def test_only_regular_dated_files_and_isolated_originals(self):
+        (self.root / 'private.txt').write_text('private')
         (self.root / '2026-01-02.md').mkdir()
         (self.root / '2026-02-30.md').write_text('invalid')
         (self.root / '2026-02-20.html').touch()

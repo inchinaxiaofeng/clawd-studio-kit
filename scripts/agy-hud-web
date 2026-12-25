@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Clawd Studio Web HUD — Zero-dependency macOS & Linux desktop companion widget.
+"""Clawd Studio Web HUD — Zero-dependency desktop companion widget.
 
 Serves a Clawd Studio warm-alabaster dual-tab UI (AI Sessions + Daily Todo & Nagging)
 on http://127.0.0.1:23338 and opens it as a compact app window.
 """
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -20,11 +19,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import clawd_reports
-
-sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
 import clawd_daily_db as db  # noqa: E402
-from clawd_sessions import add_card_labels  # noqa: E402
+import clawd_reports  # noqa: E402
+from clawd_sessions import add_card_labels, replace_cache, session_lock  # noqa: E402
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -58,18 +55,15 @@ def mark_session_read(cid: str) -> None:
     if not cid or not STATE_FILE.exists():
         return
     try:
-        with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-            try:
-                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
-                if cid in sessions and sessions[cid].get("unread"):
-                    sessions[cid]["unread"] = False
-                    tmp = STATE_FILE.with_suffix(".tmp")
-                    tmp.write_text(json.dumps({"updatedAt": time.time(), "sessions": sessions}, ensure_ascii=False, indent=2), encoding="utf-8")
-                    os.replace(tmp, STATE_FILE)
-            finally:
-                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        with session_lock(LOCK_FILE):
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
+            if cid in sessions and sessions[cid].get("unread"):
+                sessions[cid]["unread"] = False
+                data["updatedAt"] = time.time()
+                tmp = STATE_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                replace_cache(tmp, STATE_FILE)
     except Exception:
         pass
 
@@ -77,8 +71,7 @@ def mark_session_read(cid: str) -> None:
 def clear_finished_sessions() -> int:
     if not STATE_FILE.exists():
         return 0
-    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+    with session_lock(LOCK_FILE):
         data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         sessions = data["sessions"]
         kept = {k: v for k, v in sessions.items() if v.get("status") != "DONE"}
@@ -87,7 +80,7 @@ def clear_finished_sessions() -> int:
             data.update(updatedAt=time.time(), sessions=kept)
             tmp = STATE_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, STATE_FILE)
+            replace_cache(tmp, STATE_FILE)
         return count
 
 
@@ -103,7 +96,8 @@ def report_status():
 def run_report(cmd, action, html, before):
     try:
         job = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, timeout=1650)
+                             stderr=subprocess.DEVNULL, timeout=1650,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         updated = html.is_file() and html.stat().st_size and html.stat().st_mtime_ns != before
         if job.returncode:
             if action == "polish":
@@ -136,21 +130,31 @@ def report_action(action: str, auto_open=True):
     if action == "open-html":
         if not exists:
             return 409, "今天还没有可视化日报，请先点「Codex 总结今日」。"
-        opener = "open" if sys.platform == "darwin" else "xdg-open"
-        if subprocess.run([opener, str(html)], timeout=15, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode:
+        if sys.platform == "win32":
+            opened = db.open_path(html)
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            opened = subprocess.run([opener, str(html)], timeout=15, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL).returncode == 0
+        if not opened:
             return 502, "打开失败，请检查默认浏览器。"
         return 200, "已请求打开今天的可视化日报。"
     if action == "polish" and not exists:
         return 409, "润色需要今天的 HTML 日报，请先点「Codex 总结今日」。"
-    script = Path.home() / ".local" / "bin" / "clawd-daily-recap"
-    if not script.is_file() or not os.access(script, os.X_OK):
+    if sys.platform == "win32":
+        # No shebang or executable bit on Windows. Avoid invoking cmd.exe wrappers.
+        script = Path.home() / ".gemini" / "config" / "scripts" / "clawd-daily-recap"
+        command = [sys.executable, "-I", "-X", "utf8", str(script)]
+    else:
+        script = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+        command = [str(script)]
+    if not script.is_file() or (sys.platform != "win32" and not os.access(script, os.X_OK)):
         return 503, "未找到可执行的日报脚本，请检查 Clawd Studio 安装。"
     with REPORT_LOCK:
         if REPORT_STATE["busy"]:
             return 409, "已有日报任务在运行，请稍后再试。"
         before = html.stat().st_mtime_ns if exists else None
-        cmd = [str(script), "--date", day, "--no-notify"]
+        cmd = [*command, "--date", day, "--no-notify"]
         if auto_open:
             cmd.append("--open")
         if action == "polish":
@@ -162,11 +166,42 @@ def report_action(action: str, auto_open=True):
         return 202, pending
 
 
-def focus_workspace_mac_or_linux(workspace: str) -> None:
-    ws_short = (workspace or "").split("/")[-1].strip()
+def focus_windows_workspace(name: str) -> None:
+    """Best effort. Windows may decline the foreground request from the HUD."""
+    import ctypes
+    import re
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    foreground = user32.GetForegroundWindow()
+    title = ctypes.create_unicode_buffer(1024)
+    # Avoid switching from "project" to a different checkout named "project-old".
+    needle = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", re.IGNORECASE)
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def visit(handle, _):
+        hwnd = wintypes.HWND(handle)
+        if handle != foreground and user32.IsWindowVisible(hwnd):
+            if user32.GetWindowTextW(hwnd, title, len(title)) and needle.search(title.value):
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+                return False
+        return True
+
+    user32.EnumWindows(visit, 0)
+
+
+def focus_workspace(workspace: str) -> None:
+    if not isinstance(workspace, str):
+        return
+    ws_short = workspace.replace("\\", "/").rstrip("/").split("/")[-1].strip()
     if not ws_short or ws_short == "-":
         return
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        focus_windows_workspace(ws_short)
+    elif sys.platform == "darwin":
         # Bring VS Code / Antigravity / Terminal window matching workspace to front
         ws_esc = ws_short.replace('"', '\\"')
         script = f'''
@@ -197,7 +232,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     * { box-sizing: border-box; }
     body {
       margin: 0; padding: 12px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", "Microsoft YaHei UI", "Noto Sans CJK SC", sans-serif;
       color: #1f1e1d;
       background:
         radial-gradient(circle at 92% 6%, rgba(250,204,21,0.18), transparent 46%),
@@ -236,7 +271,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     #view-sessions .title, .preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .preview { color: #71675d; font-size: 12px; margin-top: 3px; }
     .done .title { text-decoration: line-through; color: #9c9488; }
-    .time { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #8a8175; flex-shrink: 0; }
+    .time { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: #8a8175; flex-shrink: 0; }
     .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: 11px; color: #8a8175; }
     .pill { padding: 1px 6px; border-radius: 5px; font-weight: 700; font-size: 10.5px; }
     .p-run { background: #fff1eb; color: #c25937; }
@@ -306,7 +341,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <form class="add-form" onsubmit="addTodo(event)">
           <div class="add-row">
-            <input id="inp-title" style="flex:1" placeholder="+ 记一条任务（支持内嵌 18:00 P0）" />
+            <input id="inp-title" style="flex:1;min-width:0" placeholder="+ 记一条任务（支持内嵌 18:00 P0）" />
             <select id="inp-prio"><option>P0</option><option selected>P1</option><option>P2</option></select>
             <button class="btn btn-primary" type="submit">添加</button>
           </div>
@@ -457,7 +492,7 @@ function render() {
     sBox.innerHTML = state.sessions.map(s => {
       const running = s.status === 'RUNNING' || s.status === 'BG_WAIT';
       const src = s.source === 'codex' || (!s.source && s.id.startsWith('codex:')) ? 'Codex' : 'Antigravity';
-      const ws = [src, s.isCLI && '命令行', (s.workspace || '').split('/').pop()].filter(Boolean).join(' · ');
+      const ws = [src, s.isCLI && '命令行', (s.workspace || '').split(/[\\/]/).filter(Boolean).pop()].filter(Boolean).join(' · ');
       const preview = s.requestPreview ?? s.task;
       const title = s.conversationTitle || preview || s.id.slice(-8);
       const since = s.statusSince || s.updatedAt || now;
@@ -467,7 +502,8 @@ function render() {
       const badge = running
         ? `<span class="pill p-run">${s.status === 'BG_WAIT' ? '后台中' : '运行中'}</span>`
         : (s.unread ? '<span class="pill p-run">✦ 未读</span>' : '<span class="p-done">回复完成</span>');
-      return `<div class="${cls}" onclick="api('/api/session/focus',{id:'${esc(s.id)}',workspace:'${esc(s.workspace||'')}'})">
+      return `<div class="${cls}" data-session="${esc(s.id)}" data-workspace="${esc(s.workspace)}"
+        onclick="api('/api/session/focus',{id:this.dataset.session,workspace:this.dataset.workspace})">
         ${glyph}
         <div class="main">
           <div class="row1"><span class="title">${esc(title)}</span><span class="time">${tStr}</span></div>
@@ -503,7 +539,7 @@ function render() {
             <span class="pill ${pCls}">${esc(t.priority)}</span>
             ${t.is_daily ? '<span>🔁每日</span>' : ''}
             ${t.pomo_count ? `<span>🍅×${t.pomo_count}</span>` : ''}
-            ${!isDone ? `<button class="btn btn-soft" style="padding:1px 6px;margin-left:auto" onclick="startPomo(${t.id},'${esc(t.title)}',event)">🍅</button>` : ''}
+            ${!isDone ? `<button class="btn btn-soft" style="padding:1px 6px;margin-left:auto" data-title="${esc(t.title)}" onclick="startPomo(${t.id},this.dataset.title,event)">🍅</button>` : ''}
             <button class="btn btn-ghost" style="padding:1px 5px" onclick="event.stopPropagation();api('/api/todo/delete',{id:${t.id}})">✕</button>
           </div>
         </div>
@@ -538,6 +574,11 @@ setInterval(refresh, 1000);
 </body>
 </html>
 """
+
+
+class HUDServer(ThreadingHTTPServer):
+    # SO_REUSEADDR lets two processes listen on the same address on Windows.
+    allow_reuse_address = sys.platform != "win32"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -589,12 +630,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        # Consume the body before replying. Unread bytes can reset a Windows
+        # socket on close and hide even a correctly generated 403 response.
         body = self._read_json()
+        hosts = {f"{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}
+        origin = self.headers.get("Origin")
+        if (self.headers.get("Host") not in hosts
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                or (origin and origin not in {f"http://{host}" for host in hosts})):
+            self._send_json({"ok": False, "message": "请从本机面板操作。"}, 403)
+            return
         if path in ("/api/todo/clear", "/api/sessions/clear", "/api/open-html", "/api/recap", "/api/polish"):
-            origin = self.headers.get("Origin")
-            if origin and origin not in {f"http://{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}:
-                self._send_json({"ok": False, "message": "请从本机面板操作。"}, 403)
-                return
             try:
                 if path == "/api/todo/clear":
                     code, message = 200, f"已归档 {db.clear_completed_today()} 项普通待办，每日固定任务已保留。"
@@ -622,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
             db.send_desktop_notify("🍅 25 分钟专注完成！", "休息 5 分钟吧！")
         elif path == "/api/session/focus":
             mark_session_read(body.get("id", ""))
-            focus_workspace_mac_or_linux(body.get("workspace", ""))
+            focus_workspace(body.get("workspace", ""))
         else:
             self._send_json({"ok": False, "message": "未知操作。"}, 404)
             return
@@ -640,7 +686,21 @@ def reminder_loop():
 
 
 def open_compact_window(url: str) -> None:
-    if sys.platform == "darwin":
+    if sys.platform == "win32":
+        for binary in ("Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"):
+            for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+                folder = os.environ.get(variable)
+                if folder and (Path(folder) / binary).is_file():
+                    try:
+                        subprocess.Popen(
+                            [str(Path(folder) / binary), f"--app={url}", "--window-size=418,640"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        )
+                        return
+                    except OSError:
+                        continue
+        os.startfile(url)
+    elif sys.platform == "darwin":
         for app_bin in (
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
@@ -663,16 +723,21 @@ def open_compact_window(url: str) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Clawd Studio Web HUD (macOS & Linux)")
+    parser = argparse.ArgumentParser(description="Clawd Studio Web HUD")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-open", action="store_true", help="只启动本地服务，不自动弹窗口")
+    if sys.platform == "win32":
+        parser.add_argument("--managed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    srv = HUDServer(("127.0.0.1", args.port), Handler)
+    if sys.platform == "win32" and args.managed:
+        from clawd_windows import monitor_hud
+        monitor_hud(srv)
     t = threading.Thread(target=reminder_loop, daemon=True)
     t.start()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    url = f"http://127.0.0.1:{args.port}/"
+    url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"Clawd Studio HUD running at {url}")
     if not args.no_open:
         threading.Timer(0.4, lambda: open_compact_window(url)).start()
@@ -680,6 +745,8 @@ def main():
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        srv.server_close()
 
 
 if __name__ == "__main__":

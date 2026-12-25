@@ -1,6 +1,6 @@
 """Isolated web HUD. Real renderer and SQLite, fake model CLIs and file opener."""
 from datetime import datetime
-from http.server import ThreadingHTTPServer
+from contextlib import closing
 from pathlib import Path
 import json
 import os
@@ -30,14 +30,32 @@ class WebActions(unittest.TestCase):
         scripts.mkdir(parents=True)
         shutil.copy(SCRIPTS / "clawd_sessions.py", scripts)
         shutil.copy(SCRIPTS / "clawd_daily_db.py", scripts)
-        self.recap = bin_dir / "clawd-daily-recap"
-        shutil.copy(SCRIPTS / self.recap.name, self.recap)
+        self.recap = (scripts if os.name == "nt" else bin_dir) / "clawd-daily-recap"
+        if os.name == "nt":
+            # The HUD starts the recap with Python -I, so stub ShellExecute in
+            # this temporary entry point instead of relying on PYTHONPATH.
+            shutil.copy(SCRIPTS / self.recap.name, scripts / "recap.py")
+            self.recap.write_text(
+                "import os, runpy\nfrom pathlib import Path\n"
+                "os.startfile = lambda path: (Path.home()/'opened').touch()\n"
+                "runpy.run_path(str(Path(__file__).with_name('recap.py')), run_name='__main__')\n"
+            )
+        else:
+            shutil.copy(SCRIPTS / self.recap.name, self.recap)
         self.recap.chmod(0o700)
-        env = patch.dict(os.environ, HOME=str(root), CLAWD_DAILY_DIR=str(root / "reports"),
+        env = patch.dict(os.environ, HOME=str(root), USERPROFILE=str(root), CODEX_HOME=str(root / ".codex"),
+                         APPDATA=str(root / "AppData/Roaming"), LOCALAPPDATA=str(root / "AppData/Local"),
+                         CLAWD_DAILY_DIR=str(root / "reports"), PYTHONUTF8="1",
                          ANTIGRAVITY_LS_ADDRESS="", ANTIGRAVITY_CSRF_TOKEN="",
                          PATH=os.pathsep.join([str(bin_dir), str(Path(sys.executable).parent), "/usr/bin", "/bin"]))
         env.start()
         self.addCleanup(env.stop)
+        if os.name == "nt":
+            os.environ["CLAWD_TEST_PYTHON"] = sys.executable
+            os.environ["PATHEXT"] = ".COM;.EXE;.BAT;.CMD"
+            startfile = patch.object(os, "startfile", side_effect=lambda path: (root / "opened").touch())
+            startfile.start()
+            self.addCleanup(startfile.stop)
         self.addCleanup(setattr, sys, "path", sys.path[:])
         modules = patch.dict(sys.modules)
         modules.start()
@@ -62,7 +80,11 @@ class WebActions(unittest.TestCase):
 
         def command(name, source):
             path = bin_dir / name
-            path.write_text("#!" + sys.executable + "\nfrom pathlib import Path\nimport sys, json\n" + source)
+            if os.name == "nt":
+                path = path.with_suffix(".py")
+                path.with_suffix(".cmd").write_text(f'@"%CLAWD_TEST_PYTHON%" "%~dp0{path.name}" %*\n')
+            path.write_text("#!" + sys.executable + "\nfrom pathlib import Path\nimport sys, json\n" + source,
+                            encoding="utf-8")
             path.chmod(0o700)
 
         for name in ["open", "xdg-open"]:
@@ -82,7 +104,7 @@ assert 'synthetic report' in Path('report.html').read_text()
 if (Path.home()/'fail').exists(): print('invalid result')
 else: print('<html><body>synthetic report <a href="https://example.org/reference">source</a></body></html>')
 """)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.hud["Handler"])
+        self.server = self.hud["HUDServer"](("127.0.0.1", 0), self.hud["Handler"])
         self.url = "http://127.0.0.1:" + str(self.server.server_port)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -121,8 +143,13 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         self.post("recap", 409)
         self.add_session()
         self.post("recap")
-        self.assertIn("synthetic report", self.html.read_text())
+        self.assertIn("synthetic report", self.html.read_text(encoding="utf-8"))
         self.assertTrue(self.html.with_suffix(".md").exists())
+        if os.name == "nt":
+            self.assertTrue((self.root / "opened").exists())
+            with patch("os.startfile", side_effect=OSError):
+                self.post("open-html", 502)
+        (self.root / "opened").unlink(missing_ok=True)
         self.post("open-html")
         self.assertTrue((self.root / "opened").exists())
 
@@ -145,7 +172,7 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         self.assertEqual(self.html.read_bytes(), original)
         fail.unlink()
         self.assertIn("已更新", self.post("polish"))
-        self.assertIn("example.org/reference", self.html.read_text())
+        self.assertIn("example.org/reference", self.html.read_text(encoding="utf-8"))
 
     def test_clear_by_tab(self):
         prior = json.loads(self.state.read_text())["sessions"]
@@ -159,6 +186,23 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         rows = self.db.list_today_tasks()
         self.assertEqual([(r["status"], r["is_daily"]) for r in rows], [("todo", 0), ("done", 1)])
 
+    def test_only_local_clients_can_change_state_or_focus(self):
+        before = self.state.read_bytes()
+        for action in ("session/focus", "sessions/clear", "todo/add"):
+            for headers in [{"Origin": "https://example.org"}, {"Host": "example.org"},
+                            {"Sec-Fetch-Site": "cross-site"}]:
+                request = Request(self.url + "/api/" + action, data=b"{}", headers=headers)
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(request, timeout=3)
+                self.assertEqual(error.exception.code, 403)
+                error.exception.close()
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_second_server_cannot_listen_on_same_port(self):
+        with self.assertRaises(OSError):
+            with self.hud["HUDServer"](self.server.server_address, self.hud["Handler"]):
+                self.fail("duplicate listener started")
+
     def native_ack(self, cid):
         request = Request(self.url + "/api/session/focus",
                           data=json.dumps({"id": cid, "workspace": ""}).encode(),
@@ -171,12 +215,12 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         codex.mkdir()
         agy = self.root / ".gemini/antigravity"
         agy.mkdir()
-        with sqlite3.connect(codex / "state_10.sqlite") as db:
+        with closing(sqlite3.connect(codex / "state_10.sqlite")) as db, db:
             db.execute("CREATE TABLE threads(id, name, title, source, originator)")
             db.execute("INSERT INTO threads VALUES ('one','主对话','首次输入','vscode','Codex Desktop')")
             db.execute("INSERT INTO threads VALUES ('two',NULL,'默认标题','cli','codex-tui')")
         (codex / "state_9.sqlite").touch()
-        with sqlite3.connect(agy / "conversation_summaries.db") as db:
+        with closing(sqlite3.connect(agy / "conversation_summaries.db")) as db, db:
             db.execute("CREATE TABLE conversation_summaries(conversation_id, title, source)")
             db.executemany("INSERT INTO conversation_summaries VALUES (?,?,?)", [
                 ("one", "架构图", ""), ("two", "飞书桥接", ""),

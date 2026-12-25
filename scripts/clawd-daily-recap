@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deep daily work summarizer via `codex exec --ephemeral -c model_reasoning_effort="ultra"`.
+"""Deep daily work summarizer via `codex exec --ephemeral`.
 
 Generates BOTH:
 1. ~/clawd-daily/YYYY-MM-DD.md   (structured Markdown, preserving USER_NOTES)
@@ -21,12 +21,40 @@ from datetime import datetime, date, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
-from clawd_sessions import excluded_agy, internal_codex_prompt
+from clawd_sessions import excluded_agy, internal_codex_prompt, replace_cache
 
-AGY_BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
-CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
+AGY_BRAIN_DIRS = (Path.home() / ".gemini/antigravity/brain", Path.home() / ".gemini/antigravity-cli/brain")
+CODEX_SESSIONS_DIR = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "sessions"
+
+
+def windows_cli(name: str) -> str:
+    """Scheduled tasks may not inherit the PATH of the interactive desktop."""
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+    # Don't implicitly search a project's current directory for executables.
+    folders = [Path(p.strip('"')) for p in os.get_exec_path()]
+    folders.extend([Path.home() / ".local/bin", local / "Microsoft/WindowsApps",
+                    roaming / "npm", local / "agy/bin"])
+    for folder in folders:
+        if folder.is_absolute():
+            for ext in (".exe", ".cmd", ".bat"):
+                path = folder / (name + ext)
+                if path.is_file():
+                    return str(path)
+    if name == "codex":
+        # Codex Desktop stores versioned copies outside of the user PATH.
+        versions = (local / "OpenAI/Codex/bin").glob("*/codex.exe")
+        newest = max((p for p in versions if p.is_file()), key=lambda p: p.stat().st_mtime_ns, default=None)
+        if newest:
+            return str(newest)
+    return ""
+
+
 def find_codex_bin() -> str:
+    if os.name == "nt":
+        return windows_cli("codex")
     found = shutil.which("codex")
     if found:
         return found
@@ -229,11 +257,11 @@ def extract_antigravity_sessions(target_day: str) -> list:
     for row in db.list_ai_sessions(target_day):
         if row.get("source") == "antigravity":
             cid = row["session_id"]
-            tp = row.get("transcript_path") or str(AGY_BRAIN_DIR / cid / ".system_generated" / "logs" / "transcript.jsonl")
+            tp = row.get("transcript_path") or AGY_BRAIN_DIRS[0] / cid / ".system_generated/logs/transcript.jsonl"
             candidates[cid] = {"id": cid, "workspace": row.get("workspace") or ws_map.get(cid, ""), "path": Path(tp)}
 
-    if AGY_BRAIN_DIR.exists():
-        for tp in AGY_BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+    for brain in AGY_BRAIN_DIRS:
+        for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
             try:
                 mtime_day = datetime.fromtimestamp(tp.stat().st_mtime).strftime("%Y-%m-%d")
                 if mtime_day < target_day:
@@ -241,6 +269,8 @@ def extract_antigravity_sessions(target_day: str) -> list:
                 cid = tp.parents[2].name
                 if cid not in candidates:
                     candidates[cid] = {"id": cid, "workspace": ws_map.get(cid, ""), "path": tp}
+                elif not candidates[cid]["path"].is_file():
+                    candidates[cid]["path"] = tp
             except Exception:
                 continue
 
@@ -464,6 +494,8 @@ def build_digest_prompt(target_day: str, sessions: list, todos: list) -> str:
 
 
 def run_codex_structured_summary(prompt: str) -> dict:
+    if not CODEX_BIN:
+        raise FileNotFoundError("未找到 Codex CLI，请确认 codex.exe 或 codex.cmd 已加入 PATH")
     with tempfile.NamedTemporaryFile(prefix="clawd-schema-", suffix=".json", delete=False, mode="w", encoding="utf-8") as sf:
         json.dump(OUTPUT_SCHEMA, sf, ensure_ascii=False)
         schema_file = Path(sf.name)
@@ -477,8 +509,7 @@ def run_codex_structured_summary(prompt: str) -> dict:
             "--skip-git-repo-check",
             "-s",
             "read-only",
-            "-c",
-            'model_reasoning_effort="ultra"',
+            *([] if os.name == "nt" else ["-c", 'model_reasoning_effort="ultra"']),
             "--output-schema",
             str(schema_file),
             "-o",
@@ -486,11 +517,13 @@ def run_codex_structured_summary(prompt: str) -> dict:
             "-",
         ]
         env = os.environ.copy()
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/local/node/bin:" + env.get("PATH", "")
+        if os.name != "nt":
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/local/node/bin:" + env.get("PATH", "")
         proc = subprocess.run(
             cmd,
             input=prompt,
-            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=1500,
@@ -912,7 +945,7 @@ def render_html_dashboard(day: str, data: dict, sessions: list, todos: list) -> 
           <span class="date-pill">{esc(day)} · {len(sessions)} 个 AI 会话</span>
         </div>
         <h1>{esc(data.get('headline') or f'{day} 每日复盘')}</h1>
-        <div class="sub">由 Codex (ultra) 结合今日待办与 Antigravity + Codex 会话时间线自动提炼 · 生成于 {datetime.now().strftime('%H:%M:%S')}</div>
+        <div class="sub">由 Codex 结合今日待办与 Antigravity + Codex 会话时间线自动提炼 · 生成于 {datetime.now().strftime('%H:%M:%S')}</div>
         <div class="kpi-grid">{highlights_html}</div>
       </div>
     </section>
@@ -972,14 +1005,15 @@ def notify_panel_tracker(event: str, day: str, error: str = "") -> None:
         "hook_event_name": event,
         "session_id": f"recap-{day}",
         "cwd": str(db.DAILY_DIR),
-        "prompt": f"✨ Codex (ultra) 生成 {day} 深度复盘",
+        "prompt": f"✨ Codex 生成 {day} 深度复盘",
         "error": error,
     }
     try:
         subprocess.run(
-            ["python3", str(tracker), "--source", "codex"],
+            [sys.executable, "-I", "-X", "utf8", str(tracker), "--source", "codex"],
             input=json.dumps(payload, ensure_ascii=False),
-            text=True,
+            encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
@@ -990,8 +1024,11 @@ def notify_panel_tracker(event: str, day: str, error: str = "") -> None:
 
 def polish_via_cli(html_path: Path, auto_open: bool) -> bool:
     """Use the installed CLI when no language-server endpoint is available."""
-    agy = shutil.which("agy") or "/Applications/Gemini.app/Contents/Helpers/agy"
-    if not os.access(agy, os.X_OK):
+    if os.name == "nt":
+        agy = windows_cli("agy")
+    else:
+        agy = shutil.which("agy") or "/Applications/Gemini.app/Contents/Helpers/agy"
+    if not agy or not os.access(agy, os.X_OK):
         return False
     prompt = (
         "读取当前目录的 report.html，润色每日复盘，保留已有事实、数字、路径和待办。"
@@ -1008,7 +1045,8 @@ def polish_via_cli(html_path: Path, auto_open: bool) -> bool:
             proc = subprocess.run(
                 [agy, "--sandbox", "--disable-slash-commands", "--print-timeout", "1200s", "--print", prompt],
                 cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, timeout=1230,
+                stderr=subprocess.DEVNULL, encoding="utf-8", timeout=1230,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             result = re.sub(r"^```(?:html)?\s*|\s*```$", "", proc.stdout.strip(), flags=re.I).strip()
             if (proc.returncode or not re.match(r"(?i)^(?:<!doctype html>\s*)?<html\b", result)
@@ -1020,7 +1058,7 @@ def polish_via_cli(html_path: Path, auto_open: bool) -> bool:
             with source.open("x", encoding="utf-8") as out:
                 out.write(result)
             shutil.copymode(html_path, source)
-            os.replace(source, html_path)
+            replace_cache(source, html_path)
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return False
     if auto_open:
@@ -1047,7 +1085,7 @@ def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True
         return polish_via_cli(html_path, auto_open)
 
     open_hint = (
-        f"完成后在终端打开该网页展示给我（macOS 执行 `open {html_path}`，Linux 执行 `xdg-open {html_path}`）。"
+        "完成后请用系统默认浏览器打开该本地 HTML 文件。"
         if auto_open
         else "完成后静默保存即可，不需要打开浏览器。"
     )
@@ -1100,7 +1138,7 @@ def trigger_antigravity_polish(html_path: Path, day: str, auto_open: bool = True
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="使用 Codex (ultra) 生成每日深度复盘 Markdown + 可视化 HTML")
+    parser = argparse.ArgumentParser(description="使用 Codex 生成每日深度复盘 Markdown + 可视化 HTML")
     parser.add_argument("--date", default="", help="指定日期 YYYY-MM-DD（默认今天）")
     parser.add_argument("--dry-run", action="store_true", help="仅打印提取的 Prompt，不调用 Codex")
     parser.add_argument("--no-notify", action="store_true", help="完成后不弹桌面通知")
@@ -1153,7 +1191,7 @@ def main() -> None:
         print(prompt[:2500])
         return
 
-    print(f"正在调用 Codex (ultra) 深度总结 {day} 的 {len(agy)} 个 Antigravity + {len(cdx)} 个 Codex 会话...")
+    print(f"正在调用 Codex 深度总结 {day} 的 {len(agy)} 个 Antigravity + {len(cdx)} 个 Codex 会话...")
     notify_panel_tracker("UserPromptSubmit", day)
     try:
         data = run_codex_structured_summary(prompt)
@@ -1166,9 +1204,7 @@ def main() -> None:
 
     html_content = render_html_dashboard(day, data, all_sessions, todos)
     html_path = db.DAILY_DIR / f"{day}.html"
-    tmp_html = html_path.with_suffix(".html.tmp")
-    tmp_html.write_text(html_content, encoding="utf-8")
-    os.replace(tmp_html, html_path)
+    db.write_report(html_path, html_content)
     notify_panel_tracker("Stop", day)
 
     print(f"✔ Markdown 日报: {md_path}")
@@ -1186,4 +1222,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
     main()

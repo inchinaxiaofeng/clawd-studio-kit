@@ -17,9 +17,12 @@ class NotificationTests(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, HOME=home.name, USERPROFILE=home.name,
+                         ANTIGRAVITY_LS_ADDRESS="", ANTIGRAVITY_CSRF_TOKEN="")
+        env.start()
+        self.addCleanup(env.stop)
         self.db = Mock()
-        with patch.dict(os.environ, {"HOME": home.name}, clear=True), \
-             patch.dict(sys.modules, clawd_daily_db=self.db), patch.object(sys, "path", sys.path.copy()):
+        with patch.dict(sys.modules, clawd_daily_db=self.db), patch.object(sys, "path", sys.path.copy()):
             sys.path.insert(0, str(TRACKER.parent))
             self.hook = runpy.run_path(str(TRACKER))
         self.assertEqual(self.hook["STATE_FILE"].parent, Path(home.name) / ".cache")
@@ -29,11 +32,11 @@ class NotificationTests(unittest.TestCase):
         update = self.hook["update_state"]
         payload = {"session_id": "test", "cwd": "/tmp/demo", "prompt": "example"}
         start = "UserPromptSubmit" if source == "codex" else "PreInvocation"
-        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "platform", platform), \
-             patch("time.time", side_effect=[100, 100 + seconds]):
+        with patch.dict(update.__globals__, sys=Mock(platform=platform),
+                        now_ts=Mock(side_effect=[100, 100 + seconds])):
             update(dict(payload, hookEventName=start), source)
             update(dict(payload, hookEventName="Stop", **stop), source)
-        sessions = json.loads(self.hook["STATE_FILE"].read_text())["sessions"]
+        sessions = json.loads(self.hook["STATE_FILE"].read_text(encoding="utf-8"))["sessions"]
         return sessions["codex:test" if source == "codex" else "test"]
 
     @patch("subprocess.run")
@@ -81,6 +84,12 @@ class NotificationTests(unittest.TestCase):
     @patch("subprocess.run")
     def test_linux_uses_existing_notifications(self, run):
         self.turn(20, platform="linux")
+        self.notify.assert_called_once()
+        run.assert_not_called()
+
+    @patch("subprocess.run")
+    def test_windows_uses_existing_notifications(self, run):
+        self.turn(20, platform="win32")
         self.notify.assert_called_once()
         run.assert_not_called()
 

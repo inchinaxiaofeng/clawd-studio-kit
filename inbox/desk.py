@@ -237,11 +237,11 @@ def main():
     os.umask(0o077)
     prefs = Path.home()/'.config/clawd-studio/inbox.json'
     if prefs.exists():
-        page = json.loads(prefs.read_text()).get('history_page')
+        page = json.loads(prefs.read_text(encoding='utf-8-sig')).get('history_page')
         if isinstance(page, str) and page:
             os.environ['CLAWD_HISTORY_PAGE'] = os.path.expanduser(page)
     req=json.loads(sys.stdin.readline())
-    feed=json.loads(INCOMING.read_text()) if INCOMING.exists() else {}
+    feed=json.loads(INCOMING.read_text(encoding='utf-8')) if INCOMING.exists() else {}
     try:
         with sqlite3.connect((BASE/'tasks.db').as_uri()+'?mode=rw',uri=True) as db:
             data=snapshot(db,feed,req)
@@ -250,12 +250,15 @@ def main():
         return
     path=BASE/'我的待办.html'
     content=render(data)
-    if not path.exists() or path.read_text()!=content:
-        with tempfile.NamedTemporaryFile(dir=BASE,delete=False,mode='w') as out:
+    if not path.exists() or path.read_text(encoding='utf-8')!=content:
+        with tempfile.NamedTemporaryFile(dir=BASE,delete=False,mode='w',encoding='utf-8') as out:
             out.write(content)
         os.replace(out.name,path)
     data['path']=str(path)
     print(json.dumps(data,ensure_ascii=False))
 
 if __name__=='__main__':
+    if os.name == 'nt':
+        sys.stdin.reconfigure(encoding='utf-8-sig')
+        sys.stdout.reconfigure(encoding='utf-8')
     main()

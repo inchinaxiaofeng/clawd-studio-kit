@@ -23,13 +23,13 @@ class Bridge(unittest.TestCase):
     def test_explicit_actions_and_daily_reset(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            env = dict(os.environ, HOME=directory, CLAWD_DAILY_DIR=str(root/"reports"))
+            env = dict(os.environ, HOME=directory, USERPROFILE=directory, CLAWD_DAILY_DIR=str(root/"reports"))
             repo = Path(__file__).resolve().parents[1]
 
             def run(*args, request=None):
                 return subprocess.run([sys.executable, "-IB", *args], cwd=repo,
                                       env=env, input=json.dumps(request),
-                                      capture_output=True, text=True, check=True).stdout
+                                      capture_output=True, encoding="utf-8", check=True).stdout
 
             def kit(code):
                 return run("-c", "import sys; sys.path.insert(0,'scripts'); "
@@ -47,7 +47,9 @@ class Bridge(unittest.TestCase):
             before = bridge()
             self.assertFalse(before["tasks"])
             self.assertEqual(len(before["items"]), 1)
-            self.assertEqual(Path(before["path"]).stat().st_mode & 0o777, 0o600)
+            self.assertIn("我的待办", Path(before["path"]).read_text(encoding="utf-8"))
+            if os.name != "nt":
+                self.assertEqual(Path(before["path"]).stat().st_mode & 0o777, 0o600)
             accept = dict(action="accept", source=item["source"], version=item["version"])
             self.assertEqual(bridge(**accept)["tasks"][0]["title"], item["title"])
             self.assertIn("error", bridge(**accept))

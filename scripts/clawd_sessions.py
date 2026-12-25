@@ -1,20 +1,67 @@
-"""Classify sessions and prepare display labels without changing routing IDs."""
-from contextlib import closing
+"""Shared session cache access, classification and display labels."""
+from contextlib import closing, contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import time
 
 
 SUGGESTION = "This is an app-generated request for a suggested next user message."
 _CONSOLIDATION = "## Memory Writing Agent: Phase 2 (Consolidation) You are a Memory Writing Agent."
 # AGY also sends a shortened <parent UUID>/<worktree> as the workspace.
 _CHILD_DIR = re.compile(
-    r"^(?:.*/\.gemini/antigravity/worktrees/)?"
+    r"^(?:.*/\.gemini/antigravity(?:-cli)?/worktrees/)?"
     r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/subagent-[^/]+-self-[0-9a-f]{8}/?$",
     re.I,
 )
+
+
+@contextmanager
+def session_lock(path):
+    """Serialize cache writers across hooks, HUD and the terminal board."""
+    with open(path, "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            # Lock the same first byte even on an empty file. LK_LOCK's default
+            # ten one-second attempts would exceed the five-second hook timeout.
+            lock.seek(0)
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EACCES or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def replace_cache(tmp, destination):
+    """On Windows, a concurrent reader can briefly prevent an atomic rename."""
+    for attempt in range(6):
+        try:
+            os.replace(tmp, destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 5:
+                raise
+            time.sleep(0.01 * 2 ** attempt)
 
 
 def is_suggestion(text):
@@ -27,7 +74,7 @@ def internal_codex_prompt(text, workspace):
         return True
     if not isinstance(text, str) or not workspace:
         return False
-    if Path(workspace).parts[-2:] != (".codex", "memories"):
+    if Path(os.path.normcase(workspace)).parts[-2:] != (".codex", "memories"):
         return False
     prefix = " ".join(text[:256].split())
     # The 80-character event feed replaces the last period with an ellipsis.
@@ -35,7 +82,14 @@ def internal_codex_prompt(text, workspace):
 
 
 def is_child_workspace(path):
-    return bool(_CHILD_DIR.fullmatch(str(path)))
+    return bool(_CHILD_DIR.fullmatch(str(path).replace("\\", "/")))
+
+
+def _agy_indexes():
+    for client in ("antigravity", "antigravity-cli"):
+        db = Path.home() / ".gemini" / client / "conversation_summaries.db"
+        if db.is_file():
+            yield db
 
 
 def child_ids(ids):
@@ -44,18 +98,18 @@ def child_ids(ids):
     found = set()
     if not ids:
         return found
-    db = Path.home() / ".gemini/antigravity/conversation_summaries.db"
-    try:
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
-            for start in range(0, len(ids), 500):
-                batch = ids[start:start + 500]
-                marks = ",".join("?" for _ in batch)
-                rows = conn.execute(
-                    f"SELECT conversation_id FROM conversation_summaries WHERE conversation_id IN ({marks}) "
-                    "AND parent_conversation_id != '' AND parent_conversation_id != conversation_id", batch)
-                found.update(row[0] for row in rows)
-    except sqlite3.Error:
-        pass
+    for db in _agy_indexes():
+        try:
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    rows = conn.execute(
+                        f"SELECT conversation_id FROM conversation_summaries WHERE conversation_id IN ({marks}) "
+                        "AND parent_conversation_id != '' AND parent_conversation_id != conversation_id", batch)
+                    found.update(row[0] for row in rows)
+        except (OSError, sqlite3.Error, ValueError):
+            continue
     return found
 
 
@@ -102,19 +156,26 @@ def _card_index(ids, codex):
             indexes = [p for p in home.glob("state_*.sqlite") if p.stem[6:].isdigit()]
             if not indexes:
                 return {}
-            db = max(indexes, key=lambda p: int(p.stem[6:]))
+            databases = [max(indexes, key=lambda p: int(p.stem[6:]))]
             table, key = "threads", "id"
         else:
-            db = Path.home() / ".gemini/antigravity/conversation_summaries.db"
+            databases = list(_agy_indexes())
             table, key = "conversation_summaries", "conversation_id"
-        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
-            columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-            fields = ["name", "title", "source", "originator"] if codex else ["title", "source"]
-            select = ", ".join(f if f in columns else "NULL" for f in fields)
-            rows = conn.execute(f"SELECT {key}, {select} FROM {table} WHERE {key} IN ({marks})", ids)
-            return {row[0]: dict(zip(fields, row[1:])) for row in rows}
-    except (OSError, sqlite3.Error, ValueError):
+    except OSError:
         return {}
+    result = {}
+    for db in databases:
+        try:
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+                columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                fields = ["name", "title", "source", "originator"] if codex else ["title", "source"]
+                select = ", ".join(f if f in columns else "NULL" for f in fields)
+                rows = conn.execute(f"SELECT {key}, {select} FROM {table} WHERE {key} IN ({marks})", ids)
+                for row in rows:
+                    result.setdefault(row[0], dict(zip(fields, row[1:])))
+        except (OSError, sqlite3.Error, ValueError):
+            continue
+    return result
 
 
 def _experiment_label(workspace):

@@ -20,7 +20,7 @@ class SessionCapture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
-        self.env = dict(os.environ, HOME=str(home), CODEX_THREAD_ID="thread-01",
+        self.env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), CODEX_THREAD_ID="thread-01",
                         CLAWD_DAILY_DIR=str(home/"reports"))
         self.db = home/".local/share/clawd-daily/tasks.db"
         self.bin = home/".gemini/config/scripts"
@@ -29,8 +29,8 @@ class SessionCapture(unittest.TestCase):
             shutil.copy(ROOT/"scripts"/name, self.bin)
 
     def todo(self, *args, check=True):
-        return subprocess.run([sys.executable, "-IB", self.bin/"todo", *args],
-                              env=self.env, check=check, text=True, capture_output=True, timeout=15)
+        return subprocess.run([sys.executable, "-IB", "-X", "utf8", self.bin/"todo", *args],
+                              env=self.env, check=check, encoding="utf-8", capture_output=True, timeout=15)
 
     def add(self, title="复核交付包", source="codex", project="Demo", extra=()):
         return json.loads(self.todo("capture", "--source", source, "--project", project,

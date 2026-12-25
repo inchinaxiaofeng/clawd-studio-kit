@@ -4,9 +4,10 @@ import datetime as dt
 import argparse
 import hashlib
 import json
-import fcntl
+from contextlib import contextmanager
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,34 @@ ROOT = DAILY/'inbox'
 PREFS = Path.home()/'.config/clawd-studio/inbox.json'
 
 
+@contextmanager
+def inbox_lock():
+    with (ROOT / 'lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def configure_stdio():
+    if os.name == 'nt':
+        sys.stdin.reconfigure(encoding='utf-8-sig')
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
+
+
 def preferences(path):
     defaults = dict(lark_cli='lark-cli', first_days=3, feishu_enabled=False,
                     feishu_images=False, history_page='')
-    values = json.loads(path.read_text()) if path and path.exists() else {}
+    values = json.loads(path.read_text(encoding='utf-8-sig')) if path and path.exists() else {}
     if not isinstance(values, dict) or any(k not in defaults or type(v) is not type(defaults[k])
                                            for k, v in values.items()):
         raise ValueError('请检查 inbox.json 字段名和类型')
@@ -33,13 +58,15 @@ def preferences(path):
 
 CONFIG = preferences(PREFS if __name__ == '__main__' else None)
 CLI=CONFIG['lark_cli']
+if os.name == 'nt':
+    CLI = shutil.which(CLI) or CLI
 LINK=re.compile(r'https://applink\.feishu\.cn/client/(?:chat/open\?openChatId=oc_[a-zA-Z0-9_-]+&position=\d+|'
              r'thread/open\?open_chat_id=(oc_[a-zA-Z0-9_-]+)&open_thread_id=(omt_[a-zA-Z0-9_-]+)'
              r'&openchatid=\1&openthreadid=\2&thread_position=\d+)')
 TZ=dt.timezone(dt.timedelta(hours=8))
 
 def dump(name,obj):
-    with tempfile.NamedTemporaryFile(mode='w',dir=ROOT,delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=ROOT,delete=False) as f:
         json.dump(obj,f,ensure_ascii=False)
     os.replace(f.name,ROOT/name)
 
@@ -167,6 +194,31 @@ def clear_images():
         if re.fullmatch(r'preview-[0-9a-f]{24}-[0-9]+[.]png',path.name) and (path.is_file() or path.is_symlink()):
             path.unlink()
 
+def preview_png(src, out):
+    if os.name != 'nt':
+        subprocess.run(['/usr/bin/sips','-s','format','png','-Z','2400',str(src),'--out',str(out)],
+                       check=True,capture_output=True,timeout=30)
+        return
+    # Windows PowerShell ships with .NET Framework. Keep paths out of the command.
+    command = """
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$img = [Drawing.Image]::FromFile($env:CLAWD_SOURCE)
+try {
+    $scale = [Math]::Min(1.0, 2400.0 / [Math]::Max($img.Width,$img.Height))
+    $w = [Math]::Max(1, [int]($img.Width * $scale))
+    $h = [Math]::Max(1, [int]($img.Height * $scale))
+    $bmp = [Drawing.Bitmap]::new($img, $w, $h)
+    try { $bmp.Save($env:CLAWD_OUTPUT, [Drawing.Imaging.ImageFormat]::Png) }
+    finally { $bmp.Dispose() }
+} finally { $img.Dispose() }
+"""
+    shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command', command],
+                   env=dict(os.environ, CLAWD_SOURCE=str(src), CLAWD_OUTPUT=str(out)),
+                   check=True, capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
 def images(state,ids,n):
     if ids:
         # Explicit manual recheck of previously indexed, unchanged messages only.
@@ -201,8 +253,7 @@ def images(state,ids,n):
                 if src.is_symlink() or not src.is_file() or not 0<src.stat().st_size<=32*1024*1024:
                     raise ValueError('图片缺失或超过 32 MiB')
                 out=Path(folder)/'view.png'
-                subprocess.run(['/usr/bin/sips','-s','format','png','-Z','2400',str(src),'--out',str(out)],
-                               check=True,capture_output=True,timeout=30)
+                preview_png(src, out)
                 path=ROOT/f'preview-{digest(k)}-{i}.png'
                 if out.is_symlink() or not out.is_file() or not out.stat().st_size:
                     raise ValueError('图片预览生成失败')
@@ -297,21 +348,20 @@ def main():
     args=p.parse_args()
     if args.ids and args.command!='images':
         p.error('--ids 仅用于手动复核图片')
-    if args.command=='images' and not Path('/usr/bin/sips').is_file():
-        p.error('图片预览需要 macOS sips')
+    if args.command=='images' and os.name != 'nt' and not Path('/usr/bin/sips').is_file():
+        p.error('图片预览需要 macOS sips 或 Windows PowerShell')
     if args.command=='images' and not CONFIG['feishu_images']:
         p.error('图片读取未启用。请先在本机设置 feishu_images。')
     if args.command not in ('status','clear-images') and not CONFIG['feishu_enabled']:
         p.error('飞书整理未启用。请先在本机设置 feishu_enabled。')
     ROOT.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with (ROOT/'lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with inbox_lock():
         if args.command in ('clear-images','images','read','review'):
             clear_images()
         if args.command=='clear-images':
             return
         path=ROOT/'state.json'
-        state=json.loads(path.read_text()) if path.exists() else dict(index={},pending={},items={})
+        state=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(index={},pending={},items={})
         if args.command=='images':
             try:
                 print(json.dumps(images(state,args.ids,min(50,max(1,args.count)))))
@@ -324,7 +374,7 @@ def main():
             try:
                 collect(state,dt.datetime.now(TZ))
             except Exception as exc:
-                old=json.loads(path.read_text()) if path.exists() else dict(index={},pending={},items={})
+                old=json.loads(path.read_text(encoding='utf-8')) if path.exists() else dict(index={},pending={},items={})
                 old['failed']=True
                 publish(old)
                 print('飞书读取未完成，上次数据保留',type(exc).__name__,str(exc)[:80] if isinstance(exc,(ValueError,RuntimeError)) else '')
@@ -343,4 +393,5 @@ def main():
                          {k:state.get(k) for k in ['failed','last','missing']}))
 
 if __name__=='__main__':
+    configure_stdio()
     sys.exit(main())

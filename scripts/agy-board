@@ -3,7 +3,6 @@
 
 import argparse
 import json
-import os
 import shutil
 import sys
 import time
@@ -11,8 +10,12 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clawd_sessions import replace_cache, session_lock
+
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
+LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 EVENTS_FILE = CACHE_DIR / "agy-events.log"
 
 # ANSI color codes
@@ -119,16 +122,37 @@ def load_events(limit: int = 8) -> list:
 def clear_finished() -> int:
     if not STATE_FILE.exists():
         return 0
-    sessions = load_sessions()
-    before = len(sessions)
-    kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    os.replace(tmp, STATE_FILE)
-    return before - len(kept)
+    with session_lock(LOCK_FILE):
+        sessions = load_sessions()
+        kept = {k: v for k, v in sessions.items() if v.get("status") in ("RUNNING", "BG_WAIT")}
+        count = len(sessions) - len(kept)
+        if count:
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            replace_cache(tmp, STATE_FILE)
+        return count
+
+
+def configure_windows_console():
+    if not sys.stdout.isatty():
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        return
+    import atexit
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno()))
+    mode = wintypes.DWORD()
+    if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING for colors and watch-mode refresh.
+        if kernel.SetConsoleMode(handle, mode.value | 0x0004):
+            atexit.register(kernel.SetConsoleMode, handle, mode.value)
 
 
 def render(show_all: bool = False, event_limit: int = 6, watch_interval: float = 0) -> str:
@@ -235,6 +259,8 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        configure_windows_console()
     parser = argparse.ArgumentParser(description="Antigravity 终端会话状态看板")
     parser.add_argument("-w", "--watch", action="store_true", help="持续刷新看板（实时监控模式）")
     parser.add_argument("-i", "--interval", type=float, default=1.0, help="watch 模式刷新间隔（秒，默认 1.0）")

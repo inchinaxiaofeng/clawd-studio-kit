@@ -36,6 +36,6 @@ class History(unittest.TestCase):
                 history.merge(state,[{"id":"demo","title":"Check dates"}])
                 sync.publish(state)
                 sync.deliver()
-                data = json.loads((root/"view/candidates.json").read_text())
+                data = json.loads((root/"view/candidates.json").read_text(encoding="utf-8"))
                 self.assertTrue(desk.source_url(data["items"][0]).endswith("#task/demo"))
                 self.assertFalse((root/"view/tasks.db").exists())

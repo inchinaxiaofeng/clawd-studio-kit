@@ -4,12 +4,12 @@
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
 
 
@@ -101,14 +101,14 @@ def main() -> None:
 
     if args.cmd == "open":
         path = db.export_daily_markdown()
-        db.open_path(path, prefer_editor=True)
+        if not db.open_path(path, prefer_editor=True):
+            sys.exit(f"无法打开日报，请设置 Markdown 默认应用: {path}")
         print(f"已打开: {path}")
         return
 
     if args.cmd == "recap":
-        recap_bin = Path.home() / ".local" / "bin" / "clawd-daily-recap"
-        subprocess.run([str(recap_bin)], check=False)
-        return
+        recap = Path(__file__).resolve().with_name("clawd-daily-recap")
+        raise SystemExit(subprocess.call([sys.executable, "-I", "-X", "utf8", str(recap)]))
 
     items = db.list_today_tasks()
     if not items:
@@ -123,4 +123,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if os.name == "nt" and sys.stdout:
+        sys.stdout.reconfigure(encoding="utf-8")
     main()

@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 AUTO = "This is an app-generated request for a suggested next user message. The user did not write this."
@@ -26,7 +26,8 @@ class SessionFilter(unittest.TestCase):
         scripts.mkdir(parents=True)
         for module in ("clawd_sessions.py", "clawd_daily_db.py"):
             shutil.copy(SCRIPTS / module, scripts)
-        for ctx in (patch.dict(os.environ, HOME=str(self.home), CLAWD_DAILY_DIR=str(self.home / "daily"),
+        for ctx in (patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home),
+                               CODEX_HOME=str(self.home / ".codex"), CLAWD_DAILY_DIR=str(self.home / "daily"),
                                ANTIGRAVITY_LS_ADDRESS="", ANTIGRAVITY_CSRF_TOKEN=""),
                     patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules)):
             ctx.start()
@@ -55,10 +56,21 @@ class SessionFilter(unittest.TestCase):
         self.hook["update_state"](dict(session_id=cid, hookEventName=event, **fields), source)
 
     def visible(self):
-        return json.loads(self.state.read_text())["sessions"] if self.state.exists() else {}
+        return json.loads(self.state.read_text(encoding="utf-8"))["sessions"] if self.state.exists() else {}
+
+    def test_running_tool_updates_resume_after_five_seconds(self):
+        with patch.dict(self.hook["update_state"].__globals__, now_ts=Mock(side_effect=[100, 103, 105])):
+            self.emit("x", "UserPromptSubmit", prompt="task")
+            self.emit("x", "PostToolUse")
+            self.assertEqual(self.visible()["codex:x"]["updatedAt"], 100)
+            self.emit("x", "PostToolUse")
+            self.assertEqual(self.visible()["codex:x"]["updatedAt"], 105)
 
     def test_lone_codex_end_creates_neither_card_nor_event(self):
         self.emit("x", "SessionEnd", cwd="/")
+        if os.name == "nt":
+            self.emit("windows-root", "SessionEnd", cwd="C:\\")
+            self.emit("windows-root-2", "SessionEnd", cwd="C:/")
         self.emit("y", "SessionStart")
         self.emit("y", "SessionEnd")
         self.assertFalse(self.visible())
@@ -186,6 +198,24 @@ class SessionFilter(unittest.TestCase):
         self.assertEqual(list(self.visible()), [PARENT])
         self.assertEqual([row["session_id"] for row in self.db.list_ai_sessions()], [PARENT])
         self.alert.assert_not_called()
+
+    def test_cli_directory_identifies_child_and_parent_title(self):
+        cli = self.agy.with_name("antigravity-cli")
+        cli.mkdir()
+        conn = sqlite3.connect(cli / "conversation_summaries.db")
+        self.addCleanup(conn.close)
+        with conn:
+            conn.execute("CREATE TABLE conversation_summaries(conversation_id, parent_conversation_id, title)")
+            conn.executemany("INSERT INTO conversation_summaries VALUES (?,?,?)",
+                             [(PARENT, "", "主任务"), ("child", PARENT, "子任务")])
+        for cid in (PARENT, "child"):
+            self.emit(cid, "PreInvocation", "antigravity", cwd="/project", prompt="task")
+        path = cli / "worktrees" / PARENT / "subagent-Demo-self-b134f80a"
+        self.emit("generated", "PreInvocation", "antigravity", workspacePaths=[str(path)])
+        self.assertEqual(list(self.visible()), [PARENT])
+        cards = list(self.visible().values())
+        sys.modules["clawd_sessions"].add_card_labels(cards)
+        self.assertEqual(cards[0]["conversationTitle"], "主任务")
 
     def test_worktree_fallback_and_regular_subagent_project(self):
         path = self.agy / "worktrees" / PARENT / "subagent-Demo-self-b134f80a"

@@ -1,6 +1,6 @@
-# Clawd Studio Kit (macOS & Linux)
+# Clawd Studio Kit（Windows、macOS、Linux）
 
-一套专为 **多开 AI 编程会话（Antigravity + Codex）** 打造的轻量本地效率套件，零外部 Python 依赖、纯本地 SQLite 存储、无云端隐私泄露。
+一套专为 **多开 AI 编程会话（Antigravity + Codex）** 打造的轻量效率套件，仅需 Python 标准库。面板和待办使用本机缓存及 SQLite。生成 AI 日报会把当天的会话片段和待办交给你配置的 Codex 服务，选择 AGY 润色时还会调用 Antigravity 并联网检索。
 
 ## 日报中心
 
@@ -21,16 +21,39 @@
 2. **Clawd Studio 暖白悬浮面板 (`agy-hud`)**
    - 双 Tab 一体：`会话`（并发监控） + `待办`（每日任务、P0/P1/P2、截止时间、每日固定任务 `🔁`、未完成次日自动顺延）。
    - **每天 10:40** 还没写今日计划自动提醒；临期/超时卡片高亮催办；内置 **25 分钟番茄钟**。
-3. **零额外空间占用的 AI 自动日报（每天 20:00）**
+3. **AI 自动日报（Windows 可选 17:00，macOS / Linux 20:00）**
    - 本地 SQLite 仅保存会话索引指针（不复制聊天原文）。
-   - 每天 **20:00**（macOS `launchd` / Linux `systemd`）自动用 `codex exec --ephemeral` 按当天时间戳提取 Antigravity + Codex 会话，生成结构化 Markdown + 可视化 HTML 复盘（含产出指标、`If-Then` 踩坑方法论、跨工作互联图谱、反直觉洞察、顿悟追问与认知增量）；若当天已提前手动生成，20:00 自动跳过不重复跑。
+   - Windows 任务计划程序、macOS `launchd` 或 Linux `systemd` 定时调用 `codex exec --ephemeral`，按当天时间戳提取 Antigravity + Codex 会话，生成结构化 Markdown 和可视化 HTML 复盘。当天已有非空 HTML 时定时任务会跳过。
    - 面板一键 **`🎨 AGY 润色+检索`**：调用 Antigravity (`Neon Medium`) 润色语言、重设计页面，并联网检索 2～4 篇相关论文/GitHub 开源项目做成「外部参考与前沿 Radar」。
 4. **可搭配桌面宠物 Clawd on Desk**
    - Mac 版官方安装包：前往 [Clawd on Desk Releases](https://github.com/rullerzhou-afk/clawd-on-desk/releases/latest) 下载 `arm64.dmg`（M 系列）或 `x64.dmg`（Intel），安装后在 Settings 中启用 Antigravity / Codex 即可与面板联动。
 
 ---
 
-## 快速安装（Mac / Linux 通用）
+## 快速安装（Windows）
+
+使用 Python 3.10 或更新版本，在仓库根目录打开 PowerShell。生成日报需要可用且已登录的 Codex，润色功能另需 Antigravity。安装前可设置 `$env:CLAWD_DAILY_DIR` 指定首次安装的日报目录，默认是 `$HOME\clawd-daily`。
+
+```powershell
+python -X utf8 .\windows.py install --schedule
+& "$HOME\.local\share\clawd-studio\bin\agy-start.cmd"
+```
+
+- 加上 `--schedule` 会为当前用户注册每天 **17:00** 的自动日报，仅在登录期间运行。电脑需要开机且处于唤醒状态。首次安装省略该参数则只手动生成。升级会保留已有计划。
+- 安装器将命令目录追加到用户 PATH，重开终端即可运行 `agy-start`、`agy-stop`、`agy-board`、`todo` 和 `clawd-daily-recap`。可用 `--no-path` 跳过 PATH 修改。脚本安装在 `$HOME\.gemini\config\scripts`，配置在 `$HOME\.config\clawd-studio`。
+- 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。在 [Codex 的 Hook 设置](https://developers.openai.com/codex/hooks/) 或 CLI 的 `/hooks` 中审核并信任指向 `session-tracker.py` 的命令，再打开新会话。安装器不会替你授予信任。
+- `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。点击会话时按项目名匹配窗口标题，标题未包含项目名或系统拒绝切换前台时仍可标为已读。Clawd Float 原生灵动岛仅支持 macOS。
+- `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
+- 升级时先执行 `agy-stop`，拉取代码后重新安装，再执行 `agy-start`。如需清理已识别的后台会话缓存，运行 `python -X utf8 "$HOME\.gemini\config\scripts\session-tracker.py" --sync`。
+
+在仓库根目录可离线运行测试，无需登录模型服务或飞书。
+
+```powershell
+python -B -m unittest discover -s tests
+python -B -m unittest discover -s inbox
+```
+
+## 快速安装（macOS / Linux）
 
 ```bash
 chmod +x install.sh uninstall.sh
@@ -61,7 +84,7 @@ chmod +x install.sh uninstall.sh
 # 一键启动 / 关闭整套桌面面板与桌宠
 agy-start            # 启动桌宠 + Clawd Studio 面板
 agy-stop             # 临时关闭窗口
-agy-stop --all       # 停用窗口 + 20:00 定时任务
+agy-stop --all       # 停用面板和日报定时任务
 agy-start --all      # 恢复整套服务
 
 # 终端实时看板
@@ -81,6 +104,14 @@ clawd-daily-recap --polish-only --open
 ```
 
 ## 卸载
+
+Windows 在仓库根目录运行以下命令。安装器会移除自己添加的命令、Hook 和计划任务，保留用户修改过的脚本、配置、待办库与日报。
+
+```powershell
+python -X utf8 .\windows.py uninstall
+```
+
+macOS / Linux 使用卸载脚本。
 
 ```bash
 ./uninstall.sh
