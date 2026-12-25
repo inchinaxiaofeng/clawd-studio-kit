@@ -6,13 +6,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import unicodedata
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
-from clawd_sessions import excluded_agy, internal_codex_prompt
+from clawd_sessions import excluded_agy, internal_codex_prompt, replace_cache
 
 DATA_DIR = Path.home() / ".local" / "share" / "clawd-daily"
 DB_PATH = DATA_DIR / "tasks.db"
@@ -25,8 +28,7 @@ def _resolve_daily_dir() -> Path:
         return Path(env_dir).expanduser()
     try:
         if CONFIG_FILE.exists():
-            import json
-            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
             if cfg.get("daily_dir"):
                 return Path(cfg["daily_dir"]).expanduser()
     except Exception:
@@ -246,6 +248,23 @@ def capture_task(title: str, source: str, project: str, session: str = "",
         return dict(created=True, id=tid, status="todo")
 
 
+def _has_desk_links(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desk_link'").fetchone()
+
+
+def _tasks_with_deadlines(conn, rows):
+    """Preserve the existing HH:MM field and add absolute inbox dates separately."""
+    items = [dict(r) for r in rows]
+    if items and _has_desk_links(conn):
+        for item in items:
+            if not item["due_time"]:
+                linked = conn.execute("SELECT due FROM desk_link WHERE task=? AND source GLOB 'om_*'",
+                                      (item["id"],)).fetchone()
+                if linked and linked["due"]:
+                    item["inbox_due"] = linked["due"]
+    return items
+
+
 def list_today_tasks() -> list:
     rollover_and_reset_daily()
     today = today_str()
@@ -260,7 +279,7 @@ def list_today_tasks() -> list:
             """,
             (today, today, today),
         ).fetchall()
-    items = [dict(r) for r in rows]
+        items = _tasks_with_deadlines(conn, rows)
     items.sort(
         key=lambda t: (
             1 if t["status"] == "done" else 0,
@@ -309,6 +328,12 @@ def delete_task(task_id: int) -> None:
 def update_task(task_id: int, title: str, priority: str, due_time: str, is_daily: bool) -> None:
     priority = priority.upper() if priority.upper() in PRIO_ORDER else "P1"
     with transaction() as conn:
+        if _has_desk_links(conn):
+            # A manually changed (or subsequently cleared) clock wins. Keep
+            # the source/version so an accepted item cannot reappear.
+            conn.execute("""UPDATE desk_link SET due='' WHERE source GLOB 'om_*'
+                            AND task IN (SELECT id FROM tasks WHERE id=? AND due_time<>?)""",
+                         (task_id, due_time.strip()))
         conn.execute(
             """
             UPDATE tasks
@@ -434,7 +459,7 @@ def list_ai_sessions(target_date: str = "") -> list:
 def due_state(task: dict, now: datetime = None) -> str:
     if task.get("status") != "todo":
         return "normal"
-    due = (task.get("due_time") or "").strip()
+    due = (task.get("due_time") or task.get("inbox_due") or "").strip()
     if not due or ":" not in due:
         return "normal"
     now = now or datetime.now()
@@ -446,8 +471,11 @@ def due_state(task: dict, now: datetime = None) -> str:
         except Exception:
             pass
     try:
-        hh, mm = map(int, due.split(":", 1))
-        due_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if not task.get("due_time") and task.get("inbox_due"):
+            due_dt = datetime.strptime(due, "%Y-%m-%d %H:%M")
+        else:
+            hh, mm = map(int, due.split(":", 1))
+            due_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
         diff = (due_dt - now).total_seconds()
         if diff <= 0:
             return "overdue"
@@ -458,10 +486,32 @@ def due_state(task: dict, now: datetime = None) -> str:
     return "normal"
 
 
+def _windows_notify(title: str, body: str) -> None:
+    # Use the registered Windows PowerShell identity. Keep private text out
+    # of the command line and insert it as text, never as code or markup.
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = """
+$manager = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
+$xml = $manager::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$nodes = $xml.GetElementsByTagName('text')
+$nodes.Item(0).InnerText = $env:CLAWD_TITLE
+$nodes.Item(1).InnerText = $env:CLAWD_BODY
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+$manager::CreateToastNotifier('Microsoft.Windows.PowerShell').Show($toast)
+"""
+    subprocess.Popen(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", script],
+        env=dict(os.environ, CLAWD_TITLE=title[:200], CLAWD_BODY=body[:500]),
+        creationflags=subprocess.CREATE_NO_WINDOW, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
 def send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
-    import sys
     try:
-        if sys.platform == "darwin":
+        if sys.platform == "win32":
+            _windows_notify(title, body)
+        elif sys.platform == "darwin":
             t_esc = title.replace("\\", "\\\\").replace('"', '\\"')
             b_esc = body.replace("\\", "\\\\").replace('"', '\\"')
             script = f'display notification "{b_esc}" with title "{t_esc}"'
@@ -476,24 +526,31 @@ def send_desktop_notify(title: str, body: str, urgency: str = "normal") -> None:
         pass
 
 
-def open_path(path: Path, prefer_editor: bool = False) -> None:
-    import shutil as _shutil, sys
+def open_path(path: Path, prefer_editor: bool = False) -> bool:
     try:
-        if sys.platform == "darwin":
-            if prefer_editor and _shutil.which("code"):
-                subprocess.Popen(["code", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        editor = shutil.which("code") if prefer_editor else None
+        if sys.platform == "win32":
+            # VS Code puts bin/code.cmd on PATH. Invoke the adjacent GUI
+            # directly so user-selected paths never pass through cmd.exe.
+            exe = Path(editor) if editor else None
+            if exe and exe.name.lower() == "code.cmd":
+                exe = exe.parent.parent / "Code.exe"
+            if exe and exe.is_absolute() and exe.suffix.lower() == ".exe" and exe.is_file():
+                subprocess.Popen([str(exe), str(path)])
             else:
-                subprocess.Popen(["open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            opener = (_shutil.which("code") if prefer_editor else None) or _shutil.which("xdg-open") or _shutil.which("code")
-            if opener:
-                subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
+                os.startfile(str(path))
+            return True
+        opener = editor or ("open" if sys.platform == "darwin" else shutil.which("xdg-open") or shutil.which("code"))
+        if not opener:
+            return False
+        subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
 
 
 def check_and_fire_reminders() -> dict:
-    """Check 10:40 planning, 20:30 evening review, and deadline nagging."""
+    """Check 10:40 planning, evening review, and deadline reminders."""
     now = datetime.now()
     today = today_str()
     result = {"plan_needed": False, "nagged_ids": []}
@@ -510,13 +567,13 @@ def check_and_fire_reminders() -> dict:
                 urgency="normal",
             )
 
-    # 2. Evening 20:30 review reminder
+    # 2. An evening review reminder is independent of recap generation.
     rev_dt = now.replace(hour=EVENING_REVIEW_HOUR, minute=EVENING_REVIEW_MINUTE, second=0, microsecond=0)
     if now >= rev_dt and get_meta("last_evening_reminded_date") != today:
         set_meta("last_evening_reminded_date", today)
         send_desktop_notify(
-            "🌙 Clawd 晚间复盘提醒 (20:30)",
-            "今日日报已同步到 每日日报目录，右键面板可一键打开复盘！",
+            "🌙 Clawd 晚间复盘提醒",
+            "打开 Clawd Studio 的日报中心，回顾今天的工作或生成日报。",
             urgency="normal",
         )
 
@@ -539,13 +596,13 @@ def check_and_fire_reminders() -> dict:
             result["nagged_ids"].append(t["id"])
             if ds == "overdue":
                 send_desktop_notify(
-                    f"⏰ Clawd 催办：任务已到点 ({t['due_time']})",
+                    f"⏰ Clawd 催办：任务已到点 ({t['due_time'] or t.get('inbox_due')})",
                     f"[{t['priority']}] {t['title']}",
                     urgency="critical",
                 )
             else:
                 send_desktop_notify(
-                    f"🔔 Clawd 提醒：距离截止不到 15 分钟 ({t['due_time']})",
+                    f"🔔 Clawd 提醒：距离截止不到 15 分钟 ({t['due_time'] or t.get('inbox_due')})",
                     f"[{t['priority']}] {t['title']}",
                     urgency="normal",
                 )
@@ -591,8 +648,8 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
             """,
             (day, day, day),
         ).fetchall()
+        items = _tasks_with_deadlines(conn, rows)
 
-    items = [dict(r) for r in rows]
     done_items = [t for t in items if t["status"] in ("done", "archived") and (t["completed_at"] or "").startswith(day)]
     todo_items = [t for t in items if t["status"] == "todo"]
     done_items.sort(key=lambda t: (PRIO_ORDER.get(t["priority"], 9), t["completed_at"]))
@@ -625,7 +682,8 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
     if todo_items:
         for t in todo_items:
             daily_tag = " 🔁" if t.get("is_daily") else ""
-            due = f" (截止 `{t['due_time']}`)" if t.get("due_time") else ""
+            deadline = t.get("due_time") or t.get("inbox_due")
+            due = f" (截止 `{deadline}`)" if deadline else ""
             pomo = f" (🍅×{t['pomo_count']})" if t.get("pomo_count") else ""
             lines.append(f"- [ ] **[{t['priority']}]**{daily_tag} {t['title']}{due}{pomo}")
     else:
@@ -638,14 +696,14 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
     elif existing_ai:
         lines.append(existing_ai)
     elif ai_rows:
-        lines.append("_（晚间 20:30 将由 Codex 自动结合今日会话逐字稿生成深度总结，当前为实时索引）_")
+        lines.append("_（当前为实时索引，可在日报中心用 Codex 生成深度总结）_")
         for r in ai_rows:
             ws = r.get("workspace") or "-"
             ttl = r.get("title") or r["session_id"][:8]
             dur = _fmt_secs(r.get("active_seconds") or 0)
             lines.append(f"- **[{ws}]** {ttl} · {r['turns']} 轮 · 运行 `{dur}`")
     else:
-        lines.append("_（晚间 20:30 自动由 Codex 读取今日 Antigravity + Codex 会话并生成总结，也可随时运行 `clawd-daily-recap` 手动触发）_")
+        lines.append("_（可运行 `clawd-daily-recap`，由 Codex 读取今日 Antigravity 和 Codex 会话生成总结）_")
     lines.append(AI_END)
 
     # Protected User Notes section
@@ -656,7 +714,16 @@ def export_daily_markdown(target_date: str = "", ai_summary_md: str = None) -> P
         lines.append("<!-- 在此手写你的今日思考或明日计划，自动更新日报时不会覆盖本区域 -->")
     lines.extend([NOTES_END, ""])
 
-    tmp = out_path.with_suffix(".md.tmp")
-    tmp.write_text("\n".join(lines), encoding="utf-8")
-    os.replace(tmp, out_path)
+    write_report(out_path, "\n".join(lines))
     return out_path
+
+
+def write_report(path: Path, contents: str) -> None:
+    """Stage each writer separately and tolerate brief Windows reader locks."""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
+    try:
+        with tmp:
+            tmp.write(contents)
+        replace_cache(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)

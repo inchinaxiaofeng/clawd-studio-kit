@@ -12,7 +12,7 @@
 
 图文整理需要额外授权。旧消息不会自动全部重读。
 
-1. 确认所选账号可以处理消息中的图片。飞书 CLI 需要支持 `im +messages-resources-download`，并获得用户身份下读取消息图片资源的权限。预览使用 macOS 的 `/usr/bin/sips`，图文理解由支持本地图片查看的 Codex 对话完成。
+1. 确认所选账号可以处理消息中的图片。飞书 CLI 需要支持 `im +messages-resources-download`，并获得用户身份下读取消息图片资源的权限。预览使用 macOS 的 `/usr/bin/sips` 或 Windows PowerShell 的 `System.Drawing`，图文理解由支持本地图片查看的 Codex 对话完成。
 2. 在本机 ~/.config/clawd-studio/inbox.json 中保留其他设置，将 `feishu_enabled` 和 `feishu_images` 都设为 `true`。运行 `python3 -B inbox/sync.py status` 检查配置格式。此命令不会尝试登录或下载图片。
 3. 把下方提示词替换到原来的固定对话计划中，保留原对话、频率和工作目录。首次设置请按下一节绑定。仅更新 GitHub 仓库不会自动修改已创建的计划。
 

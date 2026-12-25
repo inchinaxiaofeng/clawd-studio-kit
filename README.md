@@ -1,6 +1,6 @@
-# Clawd Studio Kit (macOS & Linux)
+# Clawd Studio Kit（Windows、macOS、Linux）
 
-一套专为 **多开 AI 编程会话（Antigravity + Codex）** 打造的轻量本地效率套件，零外部 Python 依赖、纯本地 SQLite 存储、无云端隐私泄露。
+Clawd Studio Kit 通过本机面板跟踪 Antigravity 和 Codex，Windows 还可接入 Claude Code。面板和待办使用 Python 标准库、本机缓存及 SQLite。生成 AI 日报会把当天的 Antigravity、Codex 会话片段和待办交给你配置的 Codex 服务，选择 AGY 润色时还会调用 Antigravity 并联网检索。
 
 ## 日报中心
 
@@ -12,7 +12,7 @@
 
 ## 核心功能
 
-1. **多 AI 会话实时监控（Antigravity + Codex）**
+1. **多 AI 会话实时监控**
    - 通过全局 Hook 自动感知所有并发会话的 `运行中 / 后台中 / 回复完成 / 出错` 状态（带 5 秒写盘节流，不伤 SSD）。
    - 刚跑完的会话自动标 **`✦ 未读`**，点击卡片可切回对应项目窗口并消掉未读。
    - Clawd Float 运行时，正常完成只在灵动岛提示。未运行或无法确认运行状态时，单轮用时至少 **20 秒** 的完成任务会发系统通知。任务出错始终发系统通知，不限时长。Linux 沿用原有桌面通知规则。
@@ -21,16 +21,57 @@
 2. **Clawd Studio 暖白悬浮面板 (`agy-hud`)**
    - 双 Tab 一体：`会话`（并发监控） + `待办`（每日任务、P0/P1/P2、截止时间、每日固定任务 `🔁`、未完成次日自动顺延）。
    - **每天 10:40** 还没写今日计划自动提醒；临期/超时卡片高亮催办；内置 **25 分钟番茄钟**。
-3. **零额外空间占用的 AI 自动日报（每天 20:00）**
+3. **AI 自动日报（Windows 可选 17:00，macOS / Linux 20:00）**
    - 本地 SQLite 仅保存会话索引指针（不复制聊天原文）。
-   - 每天 **20:00**（macOS `launchd` / Linux `systemd`）自动用 `codex exec --ephemeral` 按当天时间戳提取 Antigravity + Codex 会话，生成结构化 Markdown + 可视化 HTML 复盘（含产出指标、`If-Then` 踩坑方法论、跨工作互联图谱、反直觉洞察、顿悟追问与认知增量）；若当天已提前手动生成，20:00 自动跳过不重复跑。
+   - Windows 任务计划程序、macOS `launchd` 或 Linux `systemd` 定时调用 `codex exec --ephemeral`，按当天时间戳提取 Antigravity + Codex 会话，生成结构化 Markdown 和可视化 HTML 复盘。当天已有非空 HTML 时定时任务会跳过。
    - 面板一键 **`🎨 AGY 润色+检索`**：调用 Antigravity (`Neon Medium`) 润色语言、重设计页面，并联网检索 2～4 篇相关论文/GitHub 开源项目做成「外部参考与前沿 Radar」。
 4. **可搭配桌面宠物 Clawd on Desk**
    - Mac 版官方安装包：前往 [Clawd on Desk Releases](https://github.com/rullerzhou-afk/clawd-on-desk/releases/latest) 下载 `arm64.dmg`（M 系列）或 `x64.dmg`（Intel），安装后在 Settings 中启用 Antigravity / Codex 即可与面板联动。
 
 ---
 
-## 快速安装（Mac / Linux 通用）
+## 快速安装（Windows）
+
+使用 Python 3.10 或更新版本，在仓库根目录打开 PowerShell。生成日报需要可用且已登录的 Codex，润色功能另需 Antigravity。安装前可设置 `$env:CLAWD_DAILY_DIR` 指定首次安装的日报目录，默认是 `$HOME\clawd-daily`。
+
+```powershell
+python -X utf8 .\windows.py install --schedule
+& "$HOME\.local\share\clawd-studio\bin\agy-start.cmd"
+```
+
+- 加上 `--schedule` 会为当前用户注册每天 **17:00** 的自动日报，仅在登录期间运行。电脑需要开机且处于唤醒状态。首次安装省略该参数则只手动生成。升级会保留已有计划。
+- 安装器将命令目录追加到用户 PATH，重开终端即可运行 `agy-start`、`agy-stop`、`agy-board`、`todo` 和 `clawd-daily-recap`。可用 `--no-path` 跳过 PATH 修改。脚本安装在 `$HOME\.gemini\config\scripts`，配置在 `$HOME\.config\clawd-studio`。
+- 安装器合并 [Antigravity 全局 Hook](https://antigravity.google/docs/hooks/) 和已存在的 Codex 用户目录中的 Hook，支持 `CODEX_HOME`。安装器不会替你授予信任。
+- 在 [Codex 设置的 Hooks 页](https://developers.openai.com/codex/hooks/)、输入框旁的「Review hooks」或 CLI 的 `/hooks` 中查找用户级 `hooks.json`。如果列表只显示事件，展开 `SessionStart` 等事件的 Python 命令，核对末尾的 `session-tracker.py" --source codex`。同一脚本还对应 `UserPromptSubmit`、`PostToolUse`、`Stop`、`Interrupt` 和 `SessionEnd`。审核并信任这六条后，在新会话中验证面板更新。
+- 已有 Claude Code 用户目录时，安装器在 `~/.claude/settings.json` 合并 [Claude Code Hooks](https://code.claude.com/docs/en/hooks)，支持 `CLAUDE_CONFIG_DIR`。可用 `install --claude` 显式安装，或 `install --no-claude` 移除本工具注册的 Claude 事件。安装后新开或恢复会话，发送一次任务，可在 `/hooks` 核对。追踪程序在本机记录短提示和状态，不批准任何操作，也不会将 Claude 对话加入自动日报。部分旧版客户端在中断后要等空闲通知或退出才会更新。
+- `agy-start` 优先用 Edge 或 Chrome 小窗打开面板，也可以访问 [本机面板](http://127.0.0.1:23338/)。Windows 原生灵动岛见 [GlassIsland 的 Windows 分支](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows)。命令行会话可在灵动岛中右键复制恢复命令。按项目名匹配窗口时，若标题未包含项目名或系统拒绝切换前台，仍可标为已读。
+- 可选的 [Windows 飞书待确认收件箱](inbox/README.md#Windows-飞书待确认收件箱) 默认关闭。授权并启用后，每分钟检查直接提及，按配置整理私聊和[选定项目群](inbox/README.md#选择项目群)中的文字。Codex 生成候选，仅在本人确认后加入待办。
+- `agy-start --no-open` 仅启动后台服务。关闭浏览器窗口会保留服务，运行 `agy-stop` 可停止服务。前台调试使用 `agy-hud --no-open --port 23339`，按 Ctrl+C 退出。后台启动日志位于 `$HOME\.cache\clawd-studio-hud.log`。
+- 升级时先执行 `agy-stop`，拉取代码后重新安装，再执行 `agy-start`。如需清理已识别的后台会话缓存，运行 `python -X utf8 "$HOME\.gemini\config\scripts\session-tracker.py" --sync`。
+
+在仓库根目录可离线运行测试，无需登录模型服务或飞书。
+
+```powershell
+python -B -m unittest discover -s tests
+python -B -m unittest discover -s inbox
+```
+
+## Windows 会话标题
+
+[Clawd Island 1.5](https://github.com/inchinaxiaofeng/GlassIsland/tree/feat/windows-island/Windows) 会单独展示目标短标题和最近的用户要求。自动总结默认关闭。启用后，Windows 本机面板会用当前 Codex CLI 账号处理可见的 Claude Code、Codex 和 Antigravity 会话，消耗该账号额度。请先确认这些请求可以交给所配置的模型处理。
+
+在 `~/.config/clawd-studio/session-titles.json` 中保存以下设置。重启本机面板后生效。改为 `false` 并重启即可停用。
+
+```json
+{"enabled": true}
+```
+
+- 每个会话独立提炼，按客户端和会话编号区分，同一个项目也可以有多个标题。识别到手动命名时优先使用它。仅改变桌面卡片和本机面板的显示，不修改原对话。
+- 只有本机面板当前返回的会话会进入标题队列，最多 10 条。输入限已有名称、上次摘要以及首条和近三条不同的有效用户请求，每条最多 120 个字符。过滤常见凭证、路径、网址和系统通知。自动脱敏有局限，请勿在请求中包含机密。
+- 首次加载时可从对应会话的 Codex 索引和近期用户消息、Claude Code 本机名称和输入历史补齐缺失的目标。不会把完整会话、工具结果、附件或客户端会话编号作为标题输入。生成器在临时目录运行，关闭 Hook、工具和搜索。模型失败时沿用本地标题，15 分钟后重试。
+- 生成结果保存在 `~/.cache/clawd-session-titles.json`。缓存只保留标题、时间、生成标志与摘要指纹。Hook 启用期间另在 `~/.cache/agy-sessions.json` 中保留上述短请求，面板接口不会返回这组历史请求。已有标题只在有效目标输入发生变化后复核，最短间隔 10 分钟。进度更新、切换窗口和简单确认不会单独触发改名。
+
+## 快速安装（macOS / Linux）
 
 ```bash
 chmod +x install.sh uninstall.sh
@@ -61,7 +102,7 @@ chmod +x install.sh uninstall.sh
 # 一键启动 / 关闭整套桌面面板与桌宠
 agy-start            # 启动桌宠 + Clawd Studio 面板
 agy-stop             # 临时关闭窗口
-agy-stop --all       # 停用窗口 + 20:00 定时任务
+agy-stop --all       # 停用面板和日报定时任务
 agy-start --all      # 恢复整套服务
 
 # 终端实时看板
@@ -81,6 +122,14 @@ clawd-daily-recap --polish-only --open
 ```
 
 ## 卸载
+
+Windows 在仓库根目录运行以下命令。安装器会移除自己添加的命令、Hook 和计划任务，保留用户修改过的脚本、配置、待办库与日报。
+
+```powershell
+python -X utf8 .\windows.py uninstall
+```
+
+macOS / Linux 使用卸载脚本。
 
 ```bash
 ./uninstall.sh

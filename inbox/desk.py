@@ -1,5 +1,6 @@
 """Local widget bridge. Only explicit button actions may change tasks."""
 import datetime as dt
+from contextlib import closing
 import html
 import json
 import os
@@ -144,6 +145,47 @@ def change(db,request,items):
     db.execute("INSERT OR REPLACE INTO desk_link VALUES(?,?,?,?,?,?,?)",
                (key,v,task,row['project'],due,row['origin'],row['note']))
 
+
+def hud_candidates(db, action='read', source='', version=''):
+    """Only the delivered Feishu summaries, never raw messages or history imports."""
+    if action not in ('read', 'accept', 'ignore'):
+        raise ValueError('unknown action')
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    with db:
+        # Serialize changes with the other widgets. Always reread the delivered
+        # file after acquiring the write lock, even for a just-rendered card.
+        db.execute('BEGIN' if action == 'read' else 'BEGIN IMMEDIATE')
+        before = INCOMING.stat()
+        feed = json.loads(INCOMING.read_text(encoding='utf-8'))
+        if not isinstance(feed, dict) or not isinstance(feed.get('items'), list):
+            raise ValueError('invalid feed')
+        rows = [r for r in queue(db, feed) if r['source'].startswith('om_') and not r['closed']]
+        if action != 'read':
+            change(db, dict(action=action, source=source, version=version), rows)
+            # Delivery replaces the entire file atomically. Roll back if a
+            # replacement invalidated the version while processing this click.
+            after = INCOMING.stat()
+            if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                raise ValueError('stale feed')
+            return []
+    fields = ('source', 'version', 'title', 'level', 'project', 'due', 'note', 'previous', 'url')
+    return [{key: row[key] for key in fields} for row in rows]
+
+
+def pending_source(source, version):
+    """Recheck a delivered card without initializing the DB or recording a decision."""
+    feed = json.loads(INCOMING.read_text(encoding='utf-8'))
+    items = [item for item in feed['items'] if isinstance(item, dict) and item.get('source') == source]
+    with closing(sqlite3.connect((BASE / 'tasks.db').as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('BEGIN')
+        rows = queue(db, {'items': items})
+    if not rows or rows[0]['closed'] or rows[0]['version'] != version or not source.startswith('om_'):
+        raise ValueError('stale candidate')
+    return rows[0]['url']
+
+
 def snapshot(db,feed,request):
     db.row_factory=sqlite3.Row
     db.executescript(SCHEMA)
@@ -237,11 +279,11 @@ def main():
     os.umask(0o077)
     prefs = Path.home()/'.config/clawd-studio/inbox.json'
     if prefs.exists():
-        page = json.loads(prefs.read_text()).get('history_page')
+        page = json.loads(prefs.read_text(encoding='utf-8-sig')).get('history_page')
         if isinstance(page, str) and page:
             os.environ['CLAWD_HISTORY_PAGE'] = os.path.expanduser(page)
     req=json.loads(sys.stdin.readline())
-    feed=json.loads(INCOMING.read_text()) if INCOMING.exists() else {}
+    feed=json.loads(INCOMING.read_text(encoding='utf-8')) if INCOMING.exists() else {}
     try:
         with sqlite3.connect((BASE/'tasks.db').as_uri()+'?mode=rw',uri=True) as db:
             data=snapshot(db,feed,req)
@@ -250,12 +292,15 @@ def main():
         return
     path=BASE/'我的待办.html'
     content=render(data)
-    if not path.exists() or path.read_text()!=content:
-        with tempfile.NamedTemporaryFile(dir=BASE,delete=False,mode='w') as out:
+    if not path.exists() or path.read_text(encoding='utf-8')!=content:
+        with tempfile.NamedTemporaryFile(dir=BASE,delete=False,mode='w',encoding='utf-8') as out:
             out.write(content)
         os.replace(out.name,path)
     data['path']=str(path)
     print(json.dumps(data,ensure_ascii=False))
 
 if __name__=='__main__':
+    if os.name == 'nt':
+        sys.stdin.reconfigure(encoding='utf-8-sig')
+        sys.stdout.reconfigure(encoding='utf-8')
     main()

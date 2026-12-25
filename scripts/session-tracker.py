@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hook script that tracks session states for agy-board."""
+"""Track Antigravity, Codex and Claude Code lifecycle events for Clawd Studio."""
 
-import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -11,9 +11,10 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
-from clawd_sessions import (child_ids, excluded_agy, hidden_ids, is_child_workspace,
-                            internal_codex_prompt, request_preview)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from clawd_sessions import (ACTIVE, WAITING, child_ids, excluded_agy, hidden_ids, is_child_workspace,
+                            internal_codex_prompt, replace_cache, request_preview, session_lock,
+                            title_request, titles_enabled)
 
 try:
     import clawd_daily_db as daily_db
@@ -129,7 +130,7 @@ def short_workspace(payload: dict) -> str:
     p = Path(raw)
     name = p.name or str(p)
     parent = p.parent.name if p.parent and p.parent != p else ""
-    if parent and parent not in ("home", os.environ.get("USER", "")):
+    if parent and parent not in ("home", os.environ.get("USER"), os.environ.get("USERNAME")):
         return f"{parent}/{name}"
     return name
 
@@ -167,7 +168,7 @@ def append_event(ts: float, status: str, workspace: str, cid: str, task: str, re
         existing = existing[-MAX_EVENT_LINES:]
     tmp = EVENTS_FILE.with_suffix(".tmp")
     tmp.write_text("\n".join(existing) + "\n", encoding="utf-8")
-    os.replace(tmp, EVENTS_FILE)
+    replace_cache(tmp, EVENTS_FILE)
 
 
 def parse_rfc3339(val: str) -> float:
@@ -191,7 +192,7 @@ def save_hidden(hidden: dict, ts: float) -> None:
     tmp = HIDDEN_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(recent), encoding="utf-8")
     os.chmod(tmp, 0o600)
-    os.replace(tmp, HIDDEN_FILE)
+    replace_cache(tmp, HIDDEN_FILE)
 
 
 def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
@@ -204,7 +205,7 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
             tmp = ep.with_suffix(".tmp")
             tmp.write_text(json.dumps({"address": addr, "token": token}), encoding="utf-8")
             os.chmod(tmp, 0o600)
-            os.replace(tmp, ep)
+            replace_cache(tmp, ep)
         except Exception:
             pass
     if not addr or not token:
@@ -277,7 +278,7 @@ def write_state(sessions: dict, ts: float) -> None:
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps({"updatedAt": ts, "sessions": sessions}, ensure_ascii=False, indent=2),
                    encoding="utf-8")
-    os.replace(tmp, STATE_FILE)
+    replace_cache(tmp, STATE_FILE)
 
 
 def internal_codex_entry(entry: dict) -> bool:
@@ -286,220 +287,315 @@ def internal_codex_entry(entry: dict) -> bool:
 
 def empty_codex_end(entry: dict) -> bool:
     """A lone, successful shutdown with no project or turn is not a task."""
+    workspace = entry.get("workspacePath") or entry.get("workspace")
+    if os.name == "nt" and workspace:
+        path = Path(workspace)
+        if path.root and not path.name:
+            workspace = "/"
     return (entry.get("lastEvent") == "SessionEnd" and entry.get("status") == "DONE"
             and entry.get("createdAt") is not None and entry["createdAt"] == entry.get("updatedAt")
-            and (entry.get("workspacePath") or entry.get("workspace")) in (None, "", "-", "/")
+            and workspace in (None, "", "-", "/")
             and not any(entry.get(key) for key in ("turnStartTs", "task", "title", "unread", "error")))
 
 
+def claude_event(payload, event, previous):
+    """Translate Claude Code notifications without retaining tool input or replies."""
+    if event == "Notification":
+        kind = payload.get("notification_type")
+        if kind == "idle_prompt":
+            # Older Claude Code builds have no Interrupt event. Never turn a
+            # completed or failed response into an apparent request for input.
+            return "Interrupt" if previous in ("RUNNING", *WAITING) else ""
+        if kind == "permission_prompt":
+            return "WaitingForInput" if previous == "WAITING_FOR_INPUT" else "PermissionRequest"
+        if kind in ("elicitation_dialog", "elicitation_url_dialog"):
+            return "WaitingForInput"
+        return ""
+    if event in ("PermissionRequest", "PreToolUse") and payload.get("tool_name") == "AskUserQuestion":
+        return "WaitingForInput"
+    if event == "PostToolUseFailure":
+        # Failed tools can be retried during the same turn. Only StopFailure
+        # terminates the whole turn with an API error.
+        return "PostToolUse"
+    if event == "SessionEnd":
+        # Exiting or switching sessions is not a second successful answer.
+        return "Interrupt" if previous in ("RUNNING", *WAITING) else ""
+    if event == "SessionStart" and payload.get("source") == "compact":
+        return ""
+    if event in ("SessionStart", "UserPromptSubmit", "PermissionRequest", "PostToolUse",
+                 "Stop", "StopFailure", "Interrupt"):
+        return event
+    return ""
+
+
+def remember_title_request(entry: dict, preview: str) -> None:
+    """Keep the first goal plus the three most recent distinct user requests."""
+    if not titles_enabled():
+        entry.pop("titleHints", None)
+        return
+    hint = title_request(preview)
+    if not hint:
+        return
+    hints = entry.get("titleHints")
+    if not isinstance(hints, list) or not hints:
+        entry["titleHints"] = [hint]
+    elif hint != hints[0]:
+        recent = [value for value in hints[1:] if value != hint]
+        entry["titleHints"] = [hints[0], *recent[-2:], hint]
+
+
 def update_state(payload: dict, source: str = "antigravity") -> None:
+    if os.environ.get("CLAWD_TITLE_WORKER") == "1":
+        return  # A background title generator must never create its own card.
     event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
     cid = payload.get("conversationId") or payload.get("session_id") or payload.get("thread_id") or ""
     if not cid or not event:
         return
-    if source == "codex" and not str(cid).startswith("codex:"):
-        cid = f"codex:{cid}"
+    if source == "claude" and payload.get("agent_id"):
+        return  # Nested tools share a session ID with the main conversation.
+    if source in ("codex", "claude") and not str(cid).startswith(source + ":"):
+        cid = f"{source}:{cid}"
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ts = now_ts()
 
-    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+    with session_lock(LOCK_FILE):
         try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
             data = {}
-            if STATE_FILE.exists():
-                try:
-                    data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-                except Exception:
-                    data = {}
 
-            sessions = data.get("sessions")
-            if not isinstance(sessions, dict):
-                sessions = {}
+        sessions = data.get("sessions")
+        if not isinstance(sessions, dict):
+            sessions = {}
 
-            entry = sessions.get(cid, {})
-            prev_status = entry.get("status", "")
+        entry = sessions.get(cid, {})
+        prev_status = entry.get("status", "")
+        prev_updated = entry.get("updatedAt")
 
-            ws = short_workspace(payload)
-            ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
-            raw_task = (
-                payload.get("lastUserInput")
-                or payload.get("prompt")
-                or payload.get("user_prompt")
-                or payload.get("message")
-                or ""
-            )
-            hidden = hidden_ids()
-            if source == "codex":
-                # An internal turn must not overwrite a genuine thread.
-                internal = internal_codex_prompt(
-                    raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
-                if cid in hidden and event == "UserPromptSubmit" and raw_task and not internal:
-                    del hidden[cid]
-                    save_hidden(hidden, ts)
-                if event == "SessionStart" and not entry and not raw_task:
-                    return  # Wait for the prompt to classify this new session.
-            else:
-                internal = bool(payload.get("parentConversationId") or payload.get("parent_conversation_id")
-                                or is_child_workspace(ws_full) or is_child_workspace(entry.get("workspace"))
-                                or (cid not in hidden and cid in child_ids([cid])))
-            if internal or cid in hidden:
-                if cid not in hidden or ts - hidden[cid] > 86400:
-                    hidden[cid] = ts
-                    save_hidden(hidden, ts)
-                if entry and (source != "codex" or not entry.get("task") or internal_codex_entry(entry)):
-                    del sessions[cid]
-                    write_state(sessions, ts)
+        ws = short_workspace(payload)
+        ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
+        user_turn = event in ("UserPromptSubmit", "PreInvocation")
+        submitted = payload.get("lastUserInput") or payload.get("prompt") or payload.get("user_prompt") or ""
+        if source == "claude":
+            submitted = payload.get("prompt") if event == "UserPromptSubmit" else ""
+        raw_task = ""
+        if user_turn:
+            raw_task = submitted or (payload.get("message") if source != "claude" else "")
+        elif source != "claude" and not entry.get("task"):
+            # Some clients repeat the prompt or send tool output on later hooks.
+            # A lone lifecycle hook may still provide a legacy task.
+            raw_task = submitted if event in ("SessionStart", "SessionEnd") else payload.get("lastUserInput")
+        preview = request_preview(raw_task)
+        attachment = (source == "codex" and isinstance(raw_task, str)
+                      and raw_task.lstrip().startswith("# Files mentioned by the user:"))
+        image_only = (not preview and isinstance(raw_task, str)
+                      and re.match(r"(?i)^\s*(?:<image\b|\[Image #\d+\])", raw_task))
+        automated = bool(raw_task) and not preview and not attachment and not image_only
+        hidden = hidden_ids()
+        if source == "claude":
+            event = claude_event(payload, event, prev_status)
+            if not event:
                 return
-            task = clean_text(str(raw_task or entry.get("task") or ""))
-            model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
-            transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
-
-            entry.setdefault("id", cid)
-            entry.setdefault("createdAt", ts)
-            entry["source"] = source
-            if ws != "-":
-                entry["workspace"] = ws
-            if ws_full:
-                entry["workspacePath"] = ws_full
-            if task:
-                entry["task"] = task
-            if raw_task:
-                # Keep the legacy task for reports and older clients.
-                entry["requestPreview"] = request_preview(raw_task)
-            if model:
-                entry["model"] = model
-            entry["updatedAt"] = ts
-            entry["lastEvent"] = event
-
             if event == "SessionStart":
-                if prev_status != "RUNNING":
-                    entry["status"] = "IDLE"
-                    entry["statusSince"] = ts
+                title = request_preview(payload.get("session_title"))
+                if not entry and not title:
+                    return  # Blank new terminals do not displace actual tasks.
+                if title:
+                    entry["title"] = title
+            entry["isCLI"] = True
+            internal = False
+        elif source == "codex":
+            # An internal turn must not overwrite a genuine thread.
+            internal = internal_codex_prompt(
+                submitted or raw_task, ws_full or entry.get("workspacePath") or entry.get("workspace"))
+            if cid in hidden and event == "UserPromptSubmit" and raw_task and not automated and not internal:
+                del hidden[cid]
+                save_hidden(hidden, ts)
+            if event == "SessionStart" and not entry and not internal and (not raw_task or automated):
+                return  # Wait for the prompt to classify this new session.
+        else:
+            internal = bool(payload.get("parentConversationId") or payload.get("parent_conversation_id")
+                            or is_child_workspace(ws_full) or is_child_workspace(entry.get("workspace"))
+                            or (cid not in hidden and cid in child_ids([cid])))
+        if internal or cid in hidden:
+            if cid not in hidden or ts - hidden[cid] > 86400:
+                hidden[cid] = ts
+                save_hidden(hidden, ts)
+            if entry and (source != "codex" or not entry.get("task") or internal_codex_entry(entry)):
+                del sessions[cid]
+                write_state(sessions, ts)
+            return
+        if automated and user_turn:
+            # Synthetic prompts such as a Claude task completion must not
+            # replace a pending approval, its title or the user's last request.
+            return
+        if not attachment:
+            raw_task = preview
+        task = clean_text(str(raw_task or entry.get("task") or ""))
+        model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
+        transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
 
-            elif event in ("PreInvocation", "UserPromptSubmit"):
-                inv = payload.get("invocationNum", 0)
-                if prev_status != "RUNNING" or inv == 0 or event == "UserPromptSubmit":
-                    entry["status"] = "RUNNING"
-                    entry["statusSince"] = ts
-                    entry["turnStartTs"] = ts
-                    entry["unread"] = False
-                    entry["error"] = ""
-                    entry["terminationReason"] = ""
-                    if prev_status != "RUNNING":
-                        append_event(ts, "RUNNING", entry.get("workspace", ws), cid, task)
-                else:
-                    entry["status"] = "RUNNING"
-                entry["invocationNum"] = inv
-                if daily_db is not None:
-                    try:
-                        daily_db.record_ai_session(
-                            session_id=cid,
-                            workspace=entry.get("workspace", ws),
-                            transcript_path=transcript_path,
-                            title=entry.get("title") or task,
-                            add_turn=False,
-                            add_seconds=0.0,
-                            last_status="RUNNING",
-                            source=source,
-                        )
-                    except Exception:
-                        pass
+        entry.setdefault("id", cid)
+        entry.setdefault("createdAt", ts)
+        entry["source"] = source
+        if ws != "-":
+            entry["workspace"] = ws
+        if ws_full:
+            entry["workspacePath"] = ws_full
+        if task:
+            entry["task"] = task
+        if raw_task:
+            # Keep the legacy task for reports and older clients.
+            entry["requestPreview"] = preview
+            if user_turn and submitted:
+                remember_title_request(entry, preview)
+        if model:
+            entry["model"] = model
+        entry["updatedAt"] = ts
+        entry["lastEvent"] = event
 
-            elif event == "PostToolUse":
-                if prev_status == "RUNNING" and (ts - float(entry.get("updatedAt") or 0)) < 5.0:
-                    return
-                entry["status"] = "RUNNING"
-                entry.setdefault("statusSince", ts)
-
-            elif event in ("Stop", "Interrupt", "SessionEnd"):
-                reason = payload.get("terminationReason") or ("USER_CANCELED" if event == "Interrupt" else "")
-                fully_idle = payload.get("fullyIdle", True)
-                err = clean_text(str(payload.get("error") or ""), 120)
-
-                if not fully_idle:
-                    new_status = "BG_WAIT"
-                elif reason == "ERROR" or err:
-                    new_status = "ERROR"
-                elif reason == "USER_CANCELED" or event == "Interrupt":
-                    new_status = "CANCELED"
-                else:
-                    new_status = "DONE"
-
-                turn_start = entry.get("turnStartTs") or entry.get("statusSince") or ts
-                turn_elapsed = max(0.0, ts - float(turn_start))
-
-                entry["status"] = new_status
+        if event == "SessionStart":
+            if prev_status != "RUNNING" or source == "claude":
+                entry["status"] = "IDLE"
                 entry["statusSince"] = ts
-                entry["terminationReason"] = reason
-                entry["fullyIdle"] = fully_idle
-                entry["error"] = err
-                if source == "codex" and cid not in sessions and empty_codex_end(entry):
-                    return
-                if new_status in ("DONE", "ERROR") and prev_status in ("RUNNING", "BG_WAIT"):
-                    entry["unread"] = True
+            if source == "claude":
+                entry["unread"] = False
+                entry["error"] = ""
 
-                if new_status != prev_status or new_status in ("DONE", "ERROR", "CANCELED"):
-                    append_event(ts, new_status, entry.get("workspace", ws), cid, task, reason or err)
+        elif event in ("PreInvocation", "UserPromptSubmit"):
+            inv = payload.get("invocationNum", 0)
+            if prev_status != "RUNNING" or inv == 0 or event == "UserPromptSubmit":
+                entry["status"] = "RUNNING"
+                entry["statusSince"] = ts
+                entry["turnStartTs"] = ts
+                entry["unread"] = False
+                entry["error"] = ""
+                entry["terminationReason"] = ""
+                if prev_status != "RUNNING":
+                    append_event(ts, "RUNNING", entry.get("workspace", ws), cid, task)
+            else:
+                entry["status"] = "RUNNING"
+            entry["invocationNum"] = inv
+            if daily_db is not None and source != "claude":
+                try:
+                    daily_db.record_ai_session(
+                        session_id=cid,
+                        workspace=entry.get("workspace", ws),
+                        transcript_path=transcript_path,
+                        title=entry.get("title") or task,
+                        add_turn=False,
+                        add_seconds=0.0,
+                        last_status="RUNNING",
+                        source=source,
+                    )
+                except Exception:
+                    pass
 
-                if daily_db is not None and fully_idle and event == "Stop":
-                    try:
-                        daily_db.record_ai_session(
-                            session_id=cid,
-                            workspace=entry.get("workspace", ws),
-                            transcript_path=transcript_path,
-                            title=entry.get("title") or task,
-                            add_turn=True,
-                            add_seconds=turn_elapsed,
-                            last_status=new_status,
-                            source=source,
-                        )
-                    except Exception:
-                        pass
+        elif source == "claude" and event in ("PermissionRequest", "WaitingForInput"):
+            status = "WAITING_FOR_APPROVAL" if event == "PermissionRequest" else "WAITING_FOR_INPUT"
+            if status != prev_status:
+                entry["statusSince"] = ts
+            entry["status"] = status
 
-                if fully_idle and event == "Stop" and (
-                    new_status == "ERROR"
-                    or (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS
-                        and not island_running())
-                ):
-                    try:
-                        ws_lbl = entry.get("workspace", ws)
-                        src_lbl = "Codex" if source == "codex" else "Antigravity"
-                        dur_m, dur_s = divmod(int(turn_elapsed), 60)
-                        dur_str = f"{dur_m}m{dur_s:02d}s" if dur_m else f"{dur_s}s"
-                        if new_status == "ERROR":
-                            n_title = f"✖ {src_lbl} 出错 [{ws_lbl}]"
-                            n_body = err or task or cid[:8]
-                            urg = "critical"
-                        else:
-                            n_title = f"✔ {src_lbl} 已完成 [{ws_lbl}] ({dur_str})"
-                            n_body = clean_text(task or entry.get("title") or cid[:8], 90)
-                            urg = "normal"
-                        if daily_db is not None:
-                            daily_db.send_desktop_notify(n_title, n_body, urgency=urg)
-                    except Exception:
-                        pass
+        elif event == "PostToolUse":
+            if prev_status == "RUNNING" and (ts - float(prev_updated or 0)) < 5.0:
+                return
+            entry["status"] = "RUNNING"
+            if prev_status in WAITING:
+                entry["statusSince"] = entry.get("turnStartTs", ts)
+            entry.setdefault("statusSince", ts)
 
-            sessions[cid] = entry
+        elif event in ("Stop", "StopFailure", "Interrupt", "SessionEnd"):
+            reason = payload.get("terminationReason") or ("USER_CANCELED" if event == "Interrupt" else "")
+            fully_idle = payload.get("fullyIdle", True)
+            err = clean_text(str(payload.get("error") or ""), 120)
+            if event == "StopFailure":
+                reason = "ERROR"
+
+            if not fully_idle:
+                new_status = "BG_WAIT"
+            elif reason == "ERROR" or err:
+                new_status = "ERROR"
+            elif reason == "USER_CANCELED" or event == "Interrupt":
+                new_status = "CANCELED"
+            else:
+                new_status = "DONE"
+
+            turn_start = entry.get("turnStartTs") or entry.get("statusSince") or ts
+            turn_elapsed = max(0.0, ts - float(turn_start))
+
+            entry["status"] = new_status
+            entry["statusSince"] = ts
+            entry["terminationReason"] = reason
+            entry["fullyIdle"] = fully_idle
+            entry["error"] = err
+            if source == "codex" and cid not in sessions and empty_codex_end(entry):
+                return
+            if new_status in ("DONE", "ERROR") and (prev_status in ("RUNNING", "BG_WAIT", *WAITING)
+                                                   or source == "claude"):
+                entry["unread"] = True
+
+            if new_status != prev_status or new_status in ("DONE", "ERROR", "CANCELED"):
+                append_event(ts, new_status, entry.get("workspace", ws), cid, task, reason or err)
+
+            if daily_db is not None and source != "claude" and fully_idle and event == "Stop":
+                try:
+                    daily_db.record_ai_session(
+                        session_id=cid,
+                        workspace=entry.get("workspace", ws),
+                        transcript_path=transcript_path,
+                        title=entry.get("title") or task,
+                        add_turn=True,
+                        add_seconds=turn_elapsed,
+                        last_status=new_status,
+                        source=source,
+                    )
+                except Exception:
+                    pass
+
+            if fully_idle and event in ("Stop", "StopFailure") and (
+                new_status == "ERROR"
+                or (new_status == "DONE" and turn_elapsed >= LONG_TASK_NOTIFY_SECONDS
+                    and not island_running())
+            ):
+                try:
+                    ws_lbl = entry.get("workspace", ws)
+                    src_lbl = {"codex": "Codex", "claude": "Claude Code"}.get(source, "Antigravity")
+                    dur_m, dur_s = divmod(int(turn_elapsed), 60)
+                    dur_str = f"{dur_m}m{dur_s:02d}s" if dur_m else f"{dur_s}s"
+                    if new_status == "ERROR":
+                        n_title = f"✖ {src_lbl} 出错 [{ws_lbl}]"
+                        n_body = err or task or cid[:8]
+                        urg = "critical"
+                    else:
+                        n_title = f"✔ {src_lbl} 已完成 [{ws_lbl}] ({dur_str})"
+                        n_body = clean_text(task or entry.get("title") or cid[:8], 90)
+                        urg = "normal"
+                    if daily_db is not None:
+                        daily_db.send_desktop_notify(n_title, n_body, urgency=urg)
+                except Exception:
+                    pass
+
+        sessions[cid] = entry
+        if source != "claude":
             sync_from_ls(sessions, ts, skip_cid=cid)
 
-            # Prune very old non-running sessions
-            cutoff = ts - PRUNE_AFTER_SECONDS
-            sessions = {
-                k: v
-                for k, v in sessions.items()
-                if v.get("status") in ("RUNNING", "BG_WAIT") or v.get("updatedAt", 0) >= cutoff
-            }
+        # Prune very old non-running sessions
+        cutoff = ts - PRUNE_AFTER_SECONDS
+        sessions = {
+            k: v
+            for k, v in sessions.items()
+            if v.get("status") in ACTIVE or v.get("updatedAt", 0) >= cutoff
+        }
 
-            write_state(sessions, ts)
-        finally:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        write_state(sessions, ts)
 
 
 def filter_existing(sessions: dict, ts: float) -> None:
     """Migrate old cache entries under the same lock as incoming hooks."""
     removed = excluded_agy({cid: row.get("workspacePath") or row.get("workspace")
-                            for cid, row in sessions.items() if not cid.startswith("codex:")})
+                            for cid, row in sessions.items() if not cid.startswith(("codex:", "claude:"))})
     removed.update(cid for cid, row in sessions.items()
                    if cid.startswith("codex:") and internal_codex_entry(row))
     # Drop empty end events without suppressing later turns under the same ID.
@@ -535,7 +631,7 @@ def filter_existing(sessions: dict, ts: float) -> None:
             if kept != lines:
                 tmp = EVENTS_FILE.with_suffix(".tmp")
                 tmp.write_text("".join(kept), encoding="utf-8")
-                os.replace(tmp, EVENTS_FILE)
+                replace_cache(tmp, EVENTS_FILE)
     if removed:
         hidden = hidden_ids()
         for cid in removed:
@@ -547,18 +643,14 @@ def filter_existing(sessions: dict, ts: float) -> None:
 def sync_only() -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     ts = now_ts()
-    with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        try:
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
-            sessions = data.get("sessions", {})
-            if not isinstance(sessions, dict):
-                raise ValueError("Unexpected session cache format")
-            filter_existing(sessions, ts)
-            sync_from_ls(sessions, ts)
-            write_state(sessions, ts)
-        finally:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    with session_lock(LOCK_FILE):
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.exists() else {}
+        sessions = data.get("sessions", {})
+        if not isinstance(sessions, dict):
+            raise ValueError("Unexpected session cache format")
+        filter_existing(sessions, ts)
+        sync_from_ls(sessions, ts)
+        write_state(sessions, ts)
 
 
 def main() -> None:
@@ -574,7 +666,9 @@ def main() -> None:
 
     event = ""
     try:
-        raw = sys.stdin.read()
+        # Hook JSON arrives as UTF-8 bytes even when redirected stdin defaults
+        # to a Windows code page. json.loads also accepts UTF-8 with a BOM.
+        raw = getattr(sys.stdin, "buffer", sys.stdin).read()
         if raw.strip():
             payload = json.loads(raw)
             event = payload.get("hookEventName") or payload.get("hook_event_name") or ""

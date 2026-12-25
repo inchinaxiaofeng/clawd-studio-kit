@@ -81,8 +81,14 @@ def archive(root):
 
 
 def read(path):
-    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+    # Windows lacks O_NOFOLLOW. Verify the opened handle still identifies
+    # the regular file we inspected before reading any of its contents.
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise FileNotFoundError
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with open(path, "rb", opener=lambda p, mode: os.open(p, mode | flags)) as f:
+        if not os.path.samestat(before, os.fstat(f.fileno())):
             raise FileNotFoundError
         return f.read()
 

@@ -1,6 +1,5 @@
 """Import an explicitly reviewed JSON list into the inbox, without touching tasks."""
 import argparse
-import fcntl
 import json
 import os
 import sys
@@ -46,10 +45,9 @@ def main():
     os.umask(0o077)
     os.environ["CLAWD_HISTORY_PAGE"] = sync.preferences(sync.PREFS)["history_page"]
     sync.ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (sync.ROOT/"lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with sync.inbox_lock():
         path = sync.ROOT/"state.json"
-        state = json.loads(path.read_text()) if path.exists() else dict(items={},index={},pending={})
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else dict(items={},index={},pending={})
         before = len(sync.candidate_rows(state))
         merge(state, json.load(sys.stdin))
         print("新增候选",len(sync.candidate_rows(state))-before, "历史来源",len(state["history_board"]))
@@ -59,4 +57,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sync.configure_stdio()
     main()
