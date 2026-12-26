@@ -302,7 +302,47 @@ def report_action(action: str, auto_open=True):
         return 202, pending
 
 
-def focus_windows_workspace(name: str) -> None:
+def _window_process_name(hwnd) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")
+    kernel32 = ctypes.WinDLL("kernel32")
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def _session_focus_meta(cid: str) -> tuple:
+    if not cid or not STATE_FILE.exists():
+        return "", "", False
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        row = (data.get("sessions") or {}).get(cid)
+        if not isinstance(row, dict):
+            return "", "", False
+        source = row.get("source") or (
+            "codex" if cid.startswith("codex:") else "claude" if cid.startswith("claude:") else "antigravity"
+        )
+        title = str(row.get("conversationTitle") or row.get("title") or "").strip()
+        return source, title, bool(row.get("isCLI"))
+    except Exception:
+        return "", "", False
+
+
+def focus_windows_workspace(name: str, *, title: str = "", source: str = "") -> None:
     """Best effort. Windows may decline the foreground request from the HUD."""
     import ctypes
     import re
@@ -311,32 +351,62 @@ def focus_windows_workspace(name: str) -> None:
     user32 = ctypes.WinDLL("user32")
     user32.GetForegroundWindow.restype = wintypes.HWND
     foreground = user32.GetForegroundWindow()
-    title = ctypes.create_unicode_buffer(1024)
+    buf = ctypes.create_unicode_buffer(1024)
     # Avoid switching from "project" to a different checkout named "project-old".
     needle = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", re.IGNORECASE)
+
+    def activate(hwnd):
+        if user32.IsIconic(hwnd):
+            user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+
+    if source == "antigravity":
+        # Antigravity desktop titles reflect the active conversation, not the
+        # workspace folder name. Prefer Antigravity.exe windows over unrelated terminals.
+        hint = title.rstrip(".… ").casefold()
+        exact, matched, fallback = [], [], []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def visit_agy(handle, _):
+            hwnd = wintypes.HWND(handle)
+            if user32.IsWindowVisible(hwnd) and _window_process_name(hwnd) == "antigravity.exe":
+                text = buf.value if user32.GetWindowTextW(hwnd, buf, len(buf)) else ""
+                folded = text.rstrip(".… ").casefold()
+                if hint and folded and (hint in folded or folded in hint):
+                    exact.append(hwnd)
+                elif text and needle.search(text):
+                    matched.append(hwnd)
+                else:
+                    fallback.append(hwnd)
+            return True
+
+        user32.EnumWindows(visit_agy, 0)
+        for bucket in (exact, matched, fallback):
+            if bucket:
+                activate(bucket[0])
+                return
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def visit(handle, _):
         hwnd = wintypes.HWND(handle)
         if handle != foreground and user32.IsWindowVisible(hwnd):
-            if user32.GetWindowTextW(hwnd, title, len(title)) and needle.search(title.value):
-                if user32.IsIconic(hwnd):
-                    user32.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
-                user32.SetForegroundWindow(hwnd)
+            if user32.GetWindowTextW(hwnd, buf, len(buf)) and needle.search(buf.value):
+                activate(hwnd)
                 return False
         return True
 
     user32.EnumWindows(visit, 0)
 
 
-def focus_workspace(workspace: str) -> None:
+def focus_workspace(workspace: str, session_id: str = "") -> None:
     if not isinstance(workspace, str):
         return
     ws_short = workspace.replace("\\", "/").rstrip("/").split("/")[-1].strip()
     if not ws_short or ws_short == "-":
         return
     if sys.platform == "win32":
-        focus_windows_workspace(ws_short)
+        source, title, is_cli = _session_focus_meta(session_id) if session_id else ("", "", False)
+        focus_windows_workspace(ws_short, title=title, source="" if is_cli else source)
     elif sys.platform == "darwin":
         # Bring VS Code / Antigravity / Terminal window matching workspace to front
         ws_esc = ws_short.replace('"', '\\"')
@@ -847,8 +917,9 @@ class Handler(BaseHTTPRequestHandler):
             db.increment_pomo(int(body.get("id", 0)))
             db.send_desktop_notify("🍅 25 分钟专注完成！", "休息 5 分钟吧！")
         elif path == "/api/session/focus":
-            mark_session_read(body.get("id", ""))
-            focus_workspace(body.get("workspace", ""))
+            cid = body.get("id", "")
+            mark_session_read(cid)
+            focus_workspace(body.get("workspace", ""), cid)
         else:
             self._send_json({"ok": False, "message": "未知操作。"}, 404)
             return

@@ -102,6 +102,37 @@ class WindowsHUD(unittest.TestCase):
             self.assertEqual(user32.ShowWindowAsync.call_args.args[0].value, 3)
             self.assertEqual(user32.SetForegroundWindow.call_args.args[0].value, 3)
 
+    def test_focus_prefers_antigravity_window_by_conversation_title(self):
+        state = self.hud["STATE_FILE"]
+        state.parent.mkdir(parents=True, exist_ok=True)
+        cid = "2687b1ed-be41-436c-af54-f7f1579397dd"
+        state.write_text(json.dumps({"sessions": {
+            cid: {"id": cid, "source": "antigravity", "workspace": "刘/clawd-studio-kit",
+                  "title": "Agent Mail Dynamic Island", "status": "RUNNING"}
+        }}), encoding="utf-8")
+
+        def title(hwnd, buf, length):
+            buf.value = {2: "clawd-studio-kit - Windows Terminal",
+                         3: "Other Chat...",
+                         4: "Agent Mail Dynamic Island..."}[hwnd.value]
+            return len(buf.value)
+
+        procs = {2: "windowsterminal.exe", 3: "antigravity.exe", 4: "antigravity.exe"}
+        with patch("ctypes.WinDLL") as dll, patch.dict(
+            self.hud["focus_windows_workspace"].__globals__,
+            {"_window_process_name": lambda hwnd: procs.get(hwnd.value, "")},
+        ):
+            user32 = dll.return_value
+            user32.GetForegroundWindow.return_value = 1
+            user32.GetWindowTextW.side_effect = title
+            user32.EnumWindows.side_effect = lambda visit, arg: all(visit(h, arg) for h in (2, 3, 4))
+            self.hud["focus_workspace"]("刘/clawd-studio-kit", cid)
+            self.assertEqual(user32.SetForegroundWindow.call_args.args[0].value, 4)
+            # Mark-read-only requests with an empty workspace never switch windows.
+            user32.EnumWindows.reset_mock()
+            self.hud["focus_workspace"]("", cid)
+            user32.EnumWindows.assert_not_called()
+
     def test_redirected_board_and_clear(self):
         state = self.hud["STATE_FILE"]
         state.parent.mkdir()
