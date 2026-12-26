@@ -76,6 +76,12 @@ def forward_to_clawd(payload: dict) -> None:
 
     if event == "PreInvocation":
         state, ev_name = "thinking", "UserPromptSubmit"
+    elif event == "PreToolUse":
+        tool_call = payload.get("toolCall")
+        tool_name = (tool_call.get("name") if isinstance(tool_call, dict) else "") or payload.get("tool_name") or ""
+        if tool_name != "ask_question":
+            return
+        state, ev_name = "attention", "PreToolUse"
     elif event == "PostToolUse":
         if has_err:
             state, ev_name = "error", "PostToolUseFailure"
@@ -257,15 +263,15 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
         entry.setdefault("workspace", "-")
 
         if run_state == "RUN_STATE_RUNNING":
-            if entry.get("status") != "RUNNING":
+            if entry.get("status") not in ("RUNNING", *WAITING):
                 entry["statusSince"] = upd
-            entry["status"] = "RUNNING"
+                entry["status"] = "RUNNING"
         elif run_state == "RUN_STATE_CANCELLING":
             entry["status"] = "CANCELED"
             entry["statusSince"] = upd
         elif run_state == "RUN_STATE_IDLE":
-            # Only overwrite if it was previously RUNNING/BG_WAIT or never tracked
-            if entry.get("status") in (None, "", "RUNNING", "BG_WAIT"):
+            # Only overwrite if it was previously RUNNING/BG_WAIT/WAITING or never tracked
+            if entry.get("status") in (None, "", "RUNNING", "BG_WAIT", *WAITING):
                 entry["status"] = "DONE"
                 entry["statusSince"] = upd
         entry["updatedAt"] = max(entry.get("updatedAt", 0), upd)
@@ -465,7 +471,10 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
 
         elif event in ("PreInvocation", "UserPromptSubmit"):
             inv = payload.get("invocationNum", 0)
-            if prev_status != "RUNNING" or inv == 0 or event == "UserPromptSubmit":
+            if prev_status in WAITING and event == "PreInvocation" and inv > 0:
+                entry["status"] = "RUNNING"
+                entry["statusSince"] = entry.get("turnStartTs", ts)
+            elif prev_status != "RUNNING" or inv == 0 or event == "UserPromptSubmit":
                 entry["status"] = "RUNNING"
                 entry["statusSince"] = ts
                 entry["turnStartTs"] = ts
@@ -491,6 +500,16 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                     )
                 except Exception:
                     pass
+
+        elif source == "antigravity" and event == "PreToolUse":
+            tool_call = payload.get("toolCall")
+            tool_name = (tool_call.get("name") if isinstance(tool_call, dict) else "") or payload.get("tool_name") or ""
+            if tool_name != "ask_question":
+                return
+            if prev_status != "WAITING_FOR_INPUT":
+                entry["statusSince"] = ts
+                append_event(ts, "WAITING_FOR_INPUT", entry.get("workspace", ws), cid, task)
+            entry["status"] = "WAITING_FOR_INPUT"
 
         elif source == "claude" and event in ("PermissionRequest", "WaitingForInput"):
             status = "WAITING_FOR_APPROVAL" if event == "PermissionRequest" else "WAITING_FOR_INPUT"
@@ -677,7 +696,7 @@ def main() -> None:
         pass
 
     # Always emit valid JSON and never block the agent loop.
-    if source == "antigravity" and event == "Stop":
+    if source == "antigravity" and event in ("Stop", "PreToolUse"):
         sys.stdout.write('{"decision": "allow"}\n')
     else:
         sys.stdout.write("{}\n")

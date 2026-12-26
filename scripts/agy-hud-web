@@ -26,13 +26,15 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
 import clawd_reports  # noqa: E402
-from clawd_sessions import ACTIVE, WAITING, add_card_labels, replace_cache, session_lock  # noqa: E402
+from clawd_sessions import (ACTIVE, WAITING, CodexWaitMonitor, add_card_labels,
+                            replace_cache, session_lock)  # noqa: E402
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
 LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
 DEFAULT_PORT = 23338
 TITLE_SERVICE = None
+CODEX_WAIT = CodexWaitMonitor()
 
 
 def load_inbox_module(name, function):
@@ -160,19 +162,24 @@ STATUS_ORDER = {"WAITING_FOR_INPUT": -1, "WAITING_FOR_APPROVAL": -1,
 
 
 def load_sessions(*, suggest=False) -> list:
-    if not STATE_FILE.exists():
-        return []
-    try:
-        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
-    except Exception:
-        return []
+    sessions = {}
+    if STATE_FILE.exists():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                sessions = data["sessions"]
+        except Exception:
+            sessions = {}
     now = time.time()
     cutoff = now - 24 * 3600
     items = [
         it for it in sessions.values()
         if it.get("status") in ACTIVE or it.get("updatedAt", 0) >= cutoff
     ]
+    try:
+        CODEX_WAIT.apply(items, now=now)
+    except Exception:
+        pass
     items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
     visible = [item for i, item in enumerate(items) if i < 10 or item.get("status") in WAITING]
     manual = {}

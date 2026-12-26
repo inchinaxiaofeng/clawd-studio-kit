@@ -6,12 +6,14 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 
 
 SUGGESTION = "This is an app-generated request for a suggested next user message."
 WAITING = ("WAITING_FOR_INPUT", "WAITING_FOR_APPROVAL")
 ACTIVE = ("RUNNING", "BG_WAIT", *WAITING)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _CONSOLIDATION = "## Memory Writing Agent: Phase 2 (Consolidation) You are a Memory Writing Agent."
 # AGY also sends a shortened <parent UUID>/<worktree> as the workspace.
 _CHILD_DIR = re.compile(
@@ -291,3 +293,285 @@ def add_card_labels(items, manual=None):
                     manual[item["id"]] = title
             if title or "task" in item or "requestPreview" in item:
                 item["requestPreview"] = "" if preview == title else preview
+
+
+def _codex_home():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
+def _latest_codex_db(home, prefix):
+    try:
+        candidates = [p for p in home.glob(f"{prefix}_*.sqlite") if p.stem[len(prefix) + 1:].isdigit()]
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: int(p.stem[len(prefix) + 1:]))
+
+
+def _normalize_rollout_path(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    cleaned = raw
+    if os.name == "nt" and cleaned.startswith("\\\\?\\") and not cleaned.startswith("\\\\?\\UNC\\"):
+        cleaned = cleaned[4:]
+    path = Path(cleaned)
+    if not path.is_absolute() or path.suffix.lower() != ".jsonl":
+        return None
+    return path
+
+
+def _verified_codex_history(owner_id, raw_path):
+    """Verify rollout filename and first session_meta header belong to owner_id."""
+    if not isinstance(owner_id, str) or not _UUID_RE.fullmatch(owner_id):
+        return None
+    path = _normalize_rollout_path(raw_path)
+    if path is None:
+        return None
+    stem = path.stem
+    if stem.endswith("-" + owner_id):
+        history_id = owner_id
+    else:
+        sep = stem.rfind("_")
+        if sep <= 0 or not stem[:sep].endswith("-" + owner_id):
+            return None
+        suffix = stem[sep + 1:]
+        if not _UUID_RE.fullmatch(suffix):
+            return None
+        history_id = suffix
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            first = fh.readline(1_048_576)
+        if not first.endswith(b"\n") and len(first) >= 1_048_576:
+            return None
+        header = json.loads(first.decode("utf-8"))
+        if (not isinstance(header, dict) or header.get("type") != "session_meta"
+                or not isinstance(header.get("payload"), dict)
+                or str(header["payload"].get("id") or "").lower() != owner_id):
+            return None
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return history_id, path
+
+
+class _CodexRolloutCursor:
+    """Incrementally scan only the current turn's bytes; retain offsets & IDs only."""
+    __slots__ = ("turn", "path", "offset", "confirmed", "requests")
+
+    def __init__(self, turn, path, offset):
+        self.turn = turn
+        self.path = path
+        self.offset = max(0, int(offset))
+        self.confirmed = False
+        self.requests = {}  # call_id -> is_async
+
+    def _consume(self, line):
+        if len(line) >= 1_048_576:
+            return
+        if not (
+            b"task_started" in line
+            or b"request_user_input" in line
+            or (self.requests and (
+                b"function_call_output" in line
+                or b"send_user_message_question_reply" in line
+                or b"task_complete" in line
+                or b"turn_aborted" in line
+            ))
+        ):
+            return
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return
+        if not isinstance(obj, dict):
+            return
+        payload = obj.get("payload")
+        if not isinstance(payload, dict):
+            return
+        ptype = payload.get("type")
+        otype = obj.get("type")
+        if otype == "event_msg":
+            if ptype == "task_started":
+                self.confirmed = payload.get("turn_id") == self.turn
+                self.requests.clear()
+            elif ptype in ("task_complete", "turn_aborted"):
+                self.requests.clear()
+            return
+        if not self.confirmed or otype != "response_item":
+            return
+        if ptype == "message" and payload.get("role") == "user":
+            content = payload.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    text = part.get("text")
+                    if isinstance(text, str) and text.startswith("<send_user_message_question_reply>"):
+                        for cid in [k for k in self.requests if k in text]:
+                            self.requests.pop(cid, None)
+            return
+        call_id = payload.get("call_id")
+        if not isinstance(call_id, str) or not call_id:
+            return
+        if ptype == "function_call":
+            name = payload.get("name")
+            if name in ("request_user_input", "request_user_input_async"):
+                self.requests[call_id] = name.endswith("_async")
+        elif ptype == "function_call_output" and self.requests.get(call_id) is False:
+            self.requests.pop(call_id, None)
+
+    def scan(self):
+        try:
+            with self.path.open("rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                end = fh.tell()
+                if self.offset > end:
+                    self.confirmed = False
+                    self.requests.clear()
+                    return False
+                fh.seek(self.offset)
+                remaining = end - self.offset
+                limit = min(remaining, 4_194_304)
+                if limit > 0:
+                    data = fh.read(limit)
+                    pos = 0
+                    while True:
+                        nl = data.find(b"\n", pos)
+                        if nl < 0:
+                            break
+                        self._consume(data[pos:nl])
+                        pos = nl + 1
+                    self.offset += pos if pos > 0 or limit < 4_194_304 else limit
+                    if limit < remaining:
+                        return False
+        except OSError:
+            return False
+        return self.confirmed and bool(self.requests)
+
+
+def _short_cwd(raw):
+    if not raw:
+        return "-"
+    p = Path(raw)
+    name = p.name or str(p)
+    parent = p.parent.name if p.parent and p.parent != p else ""
+    if parent and parent not in ("home", os.environ.get("USER"), os.environ.get("USERNAME")):
+        return f"{parent}/{name}"
+    return name
+
+
+class CodexWaitMonitor:
+    """Read-only detector for in-progress Codex turns waiting on request_user_input."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cursors = {}
+
+    def waiting_threads(self, *, now=None):
+        now = time.time() if now is None else now
+        home = _codex_home()
+        history_db = _latest_codex_db(home, "thread_history")
+        state_db = _latest_codex_db(home, "state")
+        if history_db is None or state_db is None:
+            with self._lock:
+                self._cursors.clear()
+            return {}
+        try:
+            with closing(sqlite3.connect(history_db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as hconn:
+                turns = hconn.execute(
+                    """
+                    SELECT thread_id, turn_id, rollout_byte_offset, started_at
+                    FROM thread_turns t
+                    WHERE status = 'inProgress' AND started_at >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM thread_turns t2
+                          WHERE t2.thread_id = t.thread_id AND t2.rollout_ordinal > t.rollout_ordinal
+                      )
+                    """,
+                    (int(now) - 86400,),
+                ).fetchall()
+        except (OSError, sqlite3.Error, ValueError):
+            return {}
+        if not turns:
+            with self._lock:
+                self._cursors.clear()
+            return {}
+        waiting = {}
+        next_cursors = {}
+        try:
+            with closing(sqlite3.connect(state_db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as sconn:
+                cols = {r[1] for r in sconn.execute("PRAGMA table_info(threads)")}
+                fields = ["id", "rollout_path", "cwd", "title", "name", "source", "originator"]
+                select = ", ".join(f if f in cols else "NULL" for f in fields)
+                with self._lock:
+                    old_cursors = dict(self._cursors)
+                for hist_id, turn_id, offset, started_at in turns:
+                    if (not isinstance(hist_id, str) or not _UUID_RE.fullmatch(hist_id)
+                            or not isinstance(turn_id, str) or not turn_id
+                            or not isinstance(offset, int) or offset < 0):
+                        continue
+                    rows = sconn.execute(
+                        f"SELECT {select} FROM threads "
+                        "WHERE archived = 0 AND source IN ('vscode', 'cli') "
+                        "AND (id = ?1 OR rollout_path GLOB '*_' || ?1 || '.jsonl')",
+                        (hist_id,),
+                    ).fetchall()
+                    verified = []
+                    for row in rows:
+                        info = dict(zip(fields, row))
+                        checked = _verified_codex_history(info.get("id"), info.get("rollout_path"))
+                        if checked and checked[0] == hist_id:
+                            verified.append((info, checked[1]))
+                    if len(verified) != 1:
+                        continue
+                    info, rollout_path = verified[0]
+                    if internal_codex_prompt(info.get("title"), info.get("cwd")):
+                        continue
+                    owner_id = info["id"]
+                    prev = old_cursors.get(owner_id)
+                    if prev is not None and prev.turn == turn_id and prev.path == rollout_path:
+                        cursor = prev
+                    else:
+                        cursor = _CodexRolloutCursor(turn_id, rollout_path, offset)
+                    is_waiting = cursor.scan()
+                    next_cursors[owner_id] = cursor
+                    if is_waiting:
+                        waiting[owner_id] = {
+                            "id": "codex:" + owner_id,
+                            "source": "codex",
+                            "status": "WAITING_FOR_INPUT",
+                            "workspace": _short_cwd(info.get("cwd") or ""),
+                            "workspacePath": info.get("cwd") or "",
+                            "title": request_preview(info.get("name")) or request_preview(info.get("title")),
+                            "task": request_preview(info.get("title")),
+                            "requestPreview": "",
+                            "updatedAt": float(started_at or now),
+                            "statusSince": float(started_at or now),
+                            "unread": False,
+                            "isCLI": info.get("source") == "cli" or info.get("originator") == "codex-tui",
+                        }
+        except (OSError, sqlite3.Error, ValueError):
+            return {}
+        with self._lock:
+            self._cursors = next_cursors
+        return waiting
+
+    def apply(self, items, *, now=None):
+        """Mark or insert Codex sessions currently awaiting request_user_input."""
+        waiting = self.waiting_threads(now=now)
+        if not waiting:
+            return items
+        by_id = {row.get("id"): idx for idx, row in enumerate(items) if isinstance(row, dict)}
+        for card in waiting.values():
+            cid = card["id"]
+            if cid in by_id:
+                row = dict(items[by_id[cid]])
+                row["status"] = "WAITING_FOR_INPUT"
+                if not row.get("statusSince"):
+                    row["statusSince"] = card["statusSince"]
+                items[by_id[cid]] = row
+            else:
+                items.append(card)
+        return items

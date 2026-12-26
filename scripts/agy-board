@@ -11,7 +11,9 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clawd_sessions import ACTIVE, replace_cache, session_lock
+from clawd_sessions import ACTIVE, CodexWaitMonitor, replace_cache, session_lock
+
+CODEX_WAIT = CodexWaitMonitor()
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -172,6 +174,10 @@ def render(show_all: bool = False, event_limit: int = 6, watch_interval: float =
             it for it in items
             if it.get("status") in ACTIVE or it.get("updatedAt", 0) >= cutoff
         ]
+    try:
+        CODEX_WAIT.apply(items, now=now)
+    except Exception:
+        pass
 
     items.sort(
         key=lambda it: (
