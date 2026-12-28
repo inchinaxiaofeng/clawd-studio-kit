@@ -13,6 +13,11 @@ from unittest.mock import Mock, patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 AUTO = "This is an app-generated request for a suggested next user message. The user did not write this."
+AMBIENT = (
+    "# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in this local project: /work",
+    "You are an expert at upholding safety and compliance standards for Codex ambient suggestions.\n\n"
+    "I will present you with two categories of content.",
+)
 MEMORY = "## Memory Writing Agent: Phase 2 (Consolidation)\n\nYou are a Memory Writing Agent. Your job: consolidate raw memories."
 PARENT = "00000000-0000-0000-0000-000000000001"
 
@@ -134,6 +139,38 @@ class SessionFilter(unittest.TestCase):
         self.emit("x", "UserPromptSubmit", prompt="解释一下 " + AUTO)
         self.assertEqual(self.visible()["codex:x"]["status"], "RUNNING")
         self.assertEqual(len(self.db.list_ai_sessions()), 1)
+
+    def test_ambient_suggestions_and_review_do_not_create_cards(self):
+        for cid, prompt in enumerate(AMBIENT):
+            self.emit(str(cid), "UserPromptSubmit", cwd="/work" if cid == 0 else "/", prompt=prompt)
+            for event in ("PostToolUse", "Stop", "SessionEnd"):
+                self.emit(str(cid), event)
+        self.assertFalse(self.visible())
+        self.assertFalse(self.db.list_ai_sessions())
+        self.assertFalse(self.hook["EVENTS_FILE"].exists())
+        self.alert.assert_not_called()
+        self.emit("0", "UserPromptSubmit", prompt="解释一下 " + AMBIENT[0])
+        self.emit("1", "UserPromptSubmit", prompt="You are an expert at upholding safety and compliance standards for a lab.")
+        self.assertEqual(set(self.visible()), {"codex:0", "codex:1"})
+
+    def test_sync_filters_cached_ambient_prompts_and_short_events(self):
+        self.state.parent.mkdir(exist_ok=True)
+        keep = {"codex:work": dict(task="项目建议", status="DONE", unread=True)}
+        sessions = dict(keep)
+        feed = self.hook["EVENTS_FILE"]
+        events = [dict(cid="codex:01", task="项目建议")]
+        for i, prompt in enumerate(AMBIENT):
+            cid = f"codex:{i}"
+            title = self.hook["clean_text"](prompt)
+            sessions[cid] = dict(task=title, status="DONE", unread=True)
+            events.append(dict(cid="codex:01", task=self.hook["clean_text"](prompt, 80)))
+            self.db.record_ai_session(cid, title=title, source="codex")
+        self.state.write_text(json.dumps({"sessions": sessions}))
+        feed.write_text("".join(json.dumps(event) + "\n" for event in events))
+        self.hook["sync_only"]()
+        self.assertEqual(self.visible(), keep)
+        self.assertEqual(json.loads(feed.read_text()), events[0])
+        self.assertFalse(self.db.list_ai_sessions())
 
     def test_memory_consolidation_is_hidden_but_user_tasks_survive(self):
         cwd = str(self.home / ".codex/memories")

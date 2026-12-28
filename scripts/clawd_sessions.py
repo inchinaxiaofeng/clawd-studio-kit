@@ -10,6 +10,10 @@ import time
 
 
 SUGGESTION = "This is an app-generated request for a suggested next user message."
+_AMBIENT_PROMPTS = (
+    "# Overview Generate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in ",
+    "You are an expert at upholding safety and compliance standards for Codex ambient suggestions.",
+)
 WAITING = ("WAITING_FOR_INPUT", "WAITING_FOR_APPROVAL")
 ACTIVE = ("RUNNING", "BG_WAIT", *WAITING)
 _CONSOLIDATION = "## Memory Writing Agent: Phase 2 (Consolidation) You are a Memory Writing Agent."
@@ -71,14 +75,19 @@ def is_suggestion(text):
 
 
 def internal_codex_prompt(text, workspace):
-    """Match the generated prompt and memory directory together, including short HUD paths."""
+    """Recognize Codex background prompts in hooks, cached cards and reports."""
     if is_suggestion(text):
         return True
-    if not isinstance(text, str) or not workspace:
+    if not isinstance(text, str):
+        return False
+    prefix = " ".join(text[:256].split())
+    # The event feed keeps the first 79 characters and an ellipsis.
+    if any(prefix.startswith(prompt) or prefix == prompt[:79] + "…" for prompt in _AMBIENT_PROMPTS):
+        return True
+    if not workspace:
         return False
     if Path(os.path.normcase(workspace)).parts[-2:] != (".codex", "memories"):
         return False
-    prefix = " ".join(text[:256].split())
     # The 80-character event feed replaces the last period with an ellipsis.
     return prefix.startswith(_CONSOLIDATION) or prefix == _CONSOLIDATION[:-1] + "…"
 
