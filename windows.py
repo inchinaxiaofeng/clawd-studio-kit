@@ -74,16 +74,19 @@ def write_json(path, obj):
     write_file(path, (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
 
 
-def agy_hooks(command):
+def agy_hooks(command, *, legacy=False):
     # cmd /c without an enclosing pair of quotes strips the first and
     # last quotes when the very first token is a quoted executable.
     if command.startswith('"'):
         command = "call " + command
     handler = {"type": "command", "command": command, "timeout": 5}
-    return {
+    hooks = {
         "SessionStart": [handler], "PreInvocation": [handler],
         "PostToolUse": [{"matcher": "*", "hooks": [handler]}], "Stop": [handler],
     }
+    if not legacy:
+        hooks["PreToolUse"] = [{"matcher": "^ask_question$", "hooks": [handler]}]
+    return hooks
 
 
 def codex_group(command, event, *, legacy=False):
@@ -100,7 +103,8 @@ def hook_updates(previous, command):
     changes = {}
     agy = read_json(AGY)
     key = "clawd-studio"
-    if key in agy and (not previous or agy[key] != agy_hooks(previous)):
+    owned_agy = (agy_hooks(previous), agy_hooks(previous, legacy=True)) if previous else ()
+    if key in agy and agy[key] not in owned_agy:
         raise ValueError(f"请先检查自定义的 {key} Hook，保留原文件 {AGY}")
     if command:
         agy[key] = agy_hooks(command)

@@ -119,6 +119,7 @@ cmd = f"python3 {tracker}"
 data["session-board"] = {
     "SessionStart": [{"type": "command", "command": cmd, "timeout": 5}],
     "PreInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
+    "PreToolUse": [{"matcher": "^ask_question$", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
 }
