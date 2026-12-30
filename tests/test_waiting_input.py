@@ -138,7 +138,7 @@ class WaitingInputTests(unittest.TestCase):
         sessions[AGY_ID]["status"] = "WAITING_FOR_INPUT"
         idle_resp = json.dumps({"conversations": [{
             "id": AGY_ID,
-            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stamp(1)},
+            "state": {"runState": "RUN_STATE_IDLE", "notFullyIdle": False, "updateTime": stamp(1)},
         }]}).encode("utf-8")
         fake_resp = idle_resp
         with patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS="127.0.0.1:9", ANTIGRAVITY_CSRF_TOKEN="tok"), \

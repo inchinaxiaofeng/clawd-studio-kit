@@ -3,7 +3,7 @@
 set -euo pipefail
 
 "$HOME/.local/bin/agy-stop" --all 2>/dev/null || true
-rm -f "$HOME/.local/bin"/{todo,agy-board,agy-hud,agy-start,agy-stop,clawd-daily-recap}
+rm -f "$HOME/.local/bin"/{todo,agy-board,agy-hud,agy-hud-web,agy-hud-gtk,agy-start,agy-stop,clawd-daily-recap}
 rm -f "$HOME/Library/LaunchAgents/com.clawd.daily-recap.plist"
 rm -f "$HOME/.config/systemd/user/clawd-daily-recap."{service,timer}
 

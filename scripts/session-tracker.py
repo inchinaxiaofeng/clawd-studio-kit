@@ -282,7 +282,7 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
             entry["statusSince"] = upd
         elif run_state == "RUN_STATE_IDLE":
             prior = entry.get("status")
-            if prior == "BG_WAIT" and "notFullyIdle" not in state:
+            if prior in ("BG_WAIT", *WAITING) and "notFullyIdle" not in state:
                 continue
             next_status = "BG_WAIT" if state.get("notFullyIdle") else "DONE"
             if prior != next_status:
@@ -377,7 +377,7 @@ def ignore_callback(entry, event, payload, turn_id, raw_task, ts):
     if ts < entry.get("updatedAt", 0):
         return True
     if prev in ("DONE", "ERROR", "CANCELED"):
-        return event in ("SessionEnd", "Stop", "Interrupt", "PostToolUse")
+        return event in ("SessionEnd", "Stop", "Interrupt", "PostToolUse", "PreToolUse")
     if event == "PostToolUse":
         return prev == "BG_WAIT" or (prev == "RUNNING" and ts - entry.get("updatedAt", 0) < 5)
     if event == "SessionEnd" and prev in (None, "IDLE"):
@@ -419,6 +419,12 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
         entry = sessions.get(cid, {})
         prev_status = entry.get("status", "")
 
+        if source == "antigravity" and event == "PostToolUse" and prev_status in WAITING:
+            tool = payload.get("toolCall")
+            name = (tool.get("name") if isinstance(tool, dict) else None) or payload.get("tool_name")
+            if name and name != "ask_question":
+                return
+
         ws = short_workspace(payload)
         ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
         user_turn = event in ("UserPromptSubmit", "PreInvocation")
@@ -428,7 +434,7 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
         raw_task = ""
         if user_turn:
             raw_task = submitted or (payload.get("message") if source != "claude" else "")
-        elif source != "claude" and not entry.get("task"):
+        elif source != "claude" and event not in ("PreToolUse", "PostToolUse") and not entry.get("task"):
             # Some clients repeat the prompt or send tool output on later hooks.
             # A lone lifecycle hook may still provide a legacy task.
             raw_task = submitted if event in ("SessionStart", "SessionEnd") else payload.get("lastUserInput")
@@ -735,6 +741,7 @@ def main() -> None:
             source = sys.argv[idx + 1]
 
     event = ""
+    question = False
     try:
         # Hook JSON arrives as UTF-8 bytes even when redirected stdin defaults
         # to a Windows code page. json.loads also accepts UTF-8 with a BOM.
@@ -742,12 +749,16 @@ def main() -> None:
         if raw.strip():
             payload = json.loads(raw)
             event = payload.get("hookEventName") or payload.get("hook_event_name") or ""
+            if event == "PreToolUse":
+                call = payload.get("toolCall")
+                question = ((call.get("name") if isinstance(call, dict) else None)
+                            or payload.get("tool_name")) == "ask_question"
             update_state(payload, source=source)
     except Exception:
         pass
 
     # Always emit valid JSON and never block the agent loop.
-    if source == "antigravity" and event in ("PreToolUse", "Stop"):
+    if source == "antigravity" and (question or event == "Stop"):
         sys.stdout.write('{"decision": "allow"}\n')
     else:
         sys.stdout.write("{}\n")

@@ -72,7 +72,7 @@ class AntigravityWaitingTests(unittest.TestCase):
         first = self.sessions()[CID]
         self.assertEqual(first["status"], "RUNNING")
 
-        # Unrelated PreToolUse must allow and leave status unchanged.
+        # Unrelated tools receive no decision and leave status unchanged.
         self.assertEqual(
             self.run_hook({
                 "conversationId": CID,
@@ -80,7 +80,7 @@ class AntigravityWaitingTests(unittest.TestCase):
                 "workspacePaths": [ws],
                 "toolCall": {"id": "toolu_cmd", "name": "run_command", "args": {"CommandLine": "ls"}},
             }),
-            {"decision": "allow"},
+            {},
         )
         self.assertEqual(self.sessions()[CID]["status"], "RUNNING")
 

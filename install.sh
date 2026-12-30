@@ -13,12 +13,11 @@ echo "🐾 Installing Clawd Studio Kit ($OS_NAME)..."
 
 mkdir -p "$SCRIPTS_DST" "$BIN_DST" "$CFG_DIR" "$DAILY_DIR"
 
-# 1. Save config
-python3 - "$CFG_DIR/config.json" "$DAILY_DIR" << 'PY'
+# 1. Save config (preserving existing daily_dir & hud_mode on upgrade)
+HUD_MODE="$(python3 - "$CFG_DIR/config.json" "$DAILY_DIR" "${CLAWD_HUD_MODE:-}" "$OS_NAME" << 'PY'
 import json, sys
 from pathlib import Path
-cfg_path = Path(sys.argv[1])
-daily_dir = sys.argv[2]
+cfg_path, daily_dir, req_mode, os_name = Path(sys.argv[1]), sys.argv[2], sys.argv[3].strip().lower(), sys.argv[4]
 data = {}
 if cfg_path.exists():
     try:
@@ -26,14 +25,26 @@ if cfg_path.exists():
     except Exception:
         data = {}
 data.setdefault("daily_dir", daily_dir)
+if os_name == "Darwin":
+    mode = "web"
+else:
+    if req_mode in ("gtk", "web"):
+        mode = req_mode
+    else:
+        mode = data.get("hud_mode", "web")
+        if mode not in ("gtk", "web"):
+            mode = "web"
+data["hud_mode"] = mode
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+print(mode)
 PY
+)"
 
 # 2. Copy core scripts
 mkdir -p "$SCRIPTS_DST/reports"
 cp "$KIT_DIR"/scripts/reports/{index.html,style.css,app.js} "$SCRIPTS_DST/reports/"
 cp "$KIT_DIR/scripts/clawd_reports.py" "$SCRIPTS_DST/"
-for f in clawd_sessions.py clawd_daily_db.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web; do
+for f in clawd_daily_db.py clawd_sessions.py clawd_hud_core.py session-tracker.py todo agy-board clawd-daily-recap agy-hud-web agy-hud-gtk; do
   cp "$KIT_DIR/scripts/$f" "$SCRIPTS_DST/$f"
   chmod +x "$SCRIPTS_DST/$f"
 done
@@ -41,13 +52,32 @@ done
 ln -sf "$SCRIPTS_DST/todo" "$BIN_DST/todo"
 ln -sf "$SCRIPTS_DST/agy-board" "$BIN_DST/agy-board"
 ln -sf "$SCRIPTS_DST/clawd-daily-recap" "$BIN_DST/clawd-daily-recap"
-ln -sf "$SCRIPTS_DST/agy-hud-web" "$BIN_DST/agy-hud"
+ln -sf "$SCRIPTS_DST/agy-hud-web" "$BIN_DST/agy-hud-web"
+ln -sf "$SCRIPTS_DST/agy-hud-gtk" "$BIN_DST/agy-hud-gtk"
+if [[ "$OS_NAME" != "Darwin" && "$HUD_MODE" == "gtk" ]]; then
+  ln -sf "$SCRIPTS_DST/agy-hud-gtk" "$BIN_DST/agy-hud"
+else
+  ln -sf "$SCRIPTS_DST/agy-hud-web" "$BIN_DST/agy-hud"
+fi
 
 # 3. Create cross-platform agy-start and agy-stop
 cat > "$BIN_DST/agy-start" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 OS_NAME="$(uname -s)"
+CFG_FILE="$HOME/.config/clawd-studio/config.json"
+SCRIPTS_DIR="$HOME/.gemini/config/scripts"
+BIN_DIR="$HOME/.local/bin"
+
+REQ_MODE=""
+ENABLE_ALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --gtk) REQ_MODE="gtk" ;;
+    --web) REQ_MODE="web" ;;
+    --all) ENABLE_ALL=1 ;;
+  esac
+done
 
 if [[ "$OS_NAME" == "Darwin" ]]; then
   if [[ -d "/Applications/Clawd on Desk.app" ]]; then
@@ -58,21 +88,59 @@ if [[ "$OS_NAME" == "Darwin" ]]; then
     echo "✔ Clawd Studio HUD 已在运行 (http://127.0.0.1:23338)"
     open "http://127.0.0.1:23338" 2>/dev/null || true
   else
-    nohup python3 "$HOME/.gemini/config/scripts/agy-hud-web" >/tmp/clawd-studio-hud.log 2>&1 </dev/null &
+    nohup python3 "$SCRIPTS_DIR/agy-hud-web" >/tmp/clawd-studio-hud.log 2>&1 </dev/null &
     echo "🚀 已启动 Clawd Studio HUD (http://127.0.0.1:23338)"
   fi
-  if [[ "${1:-}" == "--all" ]] && [[ -f "$HOME/Library/LaunchAgents/com.clawd.daily-recap.plist" ]]; then
+  if [[ "$ENABLE_ALL" == "1" ]] && [[ -f "$HOME/Library/LaunchAgents/com.clawd.daily-recap.plist" ]]; then
     launchctl load -w "$HOME/Library/LaunchAgents/com.clawd.daily-recap.plist" 2>/dev/null || true
     echo "✔ 已启用每天 20:00 定时日报 (launchd)"
   fi
 else
-  if pgrep -f "agy-hud-web" >/dev/null 2>&1; then
-    echo "✔ Clawd Studio HUD 已在运行 (http://127.0.0.1:23338)"
-  else
-    nohup python3 "$HOME/.gemini/config/scripts/agy-hud-web" >/tmp/clawd-studio-hud.log 2>&1 </dev/null &
-    echo "🚀 已启动 Clawd Studio HUD (http://127.0.0.1:23338)"
+  MODE="$(python3 - "$CFG_FILE" "$REQ_MODE" << 'PY'
+import json, sys
+from pathlib import Path
+p, req = Path(sys.argv[1]), sys.argv[2]
+data = {}
+if p.exists():
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+mode = req if req in ("gtk", "web") else data.get("hud_mode", "web")
+if mode not in ("gtk", "web"):
+    mode = "web"
+if req in ("gtk", "web"):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data["hud_mode"] = mode
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+print(mode)
+PY
+)"
+
+  if [[ "$MODE" == "gtk" ]] && ! python3 -c "import cairo, gi; gi.require_version('Gtk', '3.0')" 2>/dev/null; then
+    echo "⚠️  未检测到 GTK3/Cairo Python 绑定，自动回退到 Web 模式 (安装: sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0)"
+    MODE="web"
   fi
-  if [[ "${1:-}" == "--all" ]]; then
+
+  if [[ "$MODE" == "gtk" ]]; then
+    ln -sf "$SCRIPTS_DIR/agy-hud-gtk" "$BIN_DIR/agy-hud"
+    if pgrep -f "agy-hud-gtk" >/dev/null 2>&1; then
+      echo "✔ Clawd Studio 暖白 GTK 悬浮窗已在运行"
+    else
+      DISPLAY="${DISPLAY:-:0}" nohup python3 "$SCRIPTS_DIR/agy-hud-gtk" >/tmp/clawd-studio-hud-gtk.log 2>&1 </dev/null &
+      echo "🚀 已启动 Clawd Studio 暖白 GTK 悬浮窗 (mode=gtk)"
+    fi
+  else
+    ln -sf "$SCRIPTS_DIR/agy-hud-web" "$BIN_DIR/agy-hud"
+    if pgrep -f "agy-hud-web" >/dev/null 2>&1; then
+      echo "✔ Clawd Studio Web HUD 已在运行 (http://127.0.0.1:23338)"
+    else
+      nohup python3 "$SCRIPTS_DIR/agy-hud-web" >/tmp/clawd-studio-hud.log 2>&1 </dev/null &
+      echo "🚀 已启动 Clawd Studio Web HUD (http://127.0.0.1:23338, mode=web)"
+    fi
+  fi
+
+  if [[ "$ENABLE_ALL" == "1" ]]; then
     systemctl --user enable --now clawd-daily-recap.timer 2>/dev/null || true
     echo "✔ 已启用每天 20:00 定时日报 (systemd)"
   fi
@@ -85,7 +153,18 @@ cat > "$BIN_DST/agy-stop" << 'EOF'
 set -euo pipefail
 OS_NAME="$(uname -s)"
 
-pkill -TERM -f "agy-hud-web" 2>/dev/null && echo "✔ 已关闭 Clawd Studio HUD" || echo "○ Clawd Studio HUD 未在运行"
+STOPPED=0
+if pkill -TERM -f "agy-hud-web" 2>/dev/null; then
+  echo "✔ 已关闭 Clawd Studio Web HUD"
+  STOPPED=1
+fi
+if pkill -TERM -f "agy-hud-gtk" 2>/dev/null; then
+  echo "✔ 已关闭 Clawd Studio GTK 悬浮窗"
+  STOPPED=1
+fi
+if [[ "$STOPPED" == "0" ]]; then
+  echo "○ Clawd Studio HUD 未在运行"
+fi
 
 if [[ "$OS_NAME" == "Darwin" ]]; then
   osascript -e 'tell application "Clawd on Desk" to quit' 2>/dev/null || true
@@ -119,7 +198,7 @@ cmd = f"python3 {tracker}"
 data["session-board"] = {
     "SessionStart": [{"type": "command", "command": cmd, "timeout": 5}],
     "PreInvocation": [{"type": "command", "command": cmd, "timeout": 5}],
-    "PreToolUse": [{"matcher": "^ask_question$", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
+    "PreToolUse": [{"matcher": "ask_question", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 5}]}],
     "Stop": [{"type": "command", "command": cmd, "timeout": 5}],
 }
@@ -224,6 +303,7 @@ fi
 echo ""
 echo "🎉 安装完成！"
 echo "   日报目录: $DAILY_DIR (可在 ~/.config/clawd-studio/config.json 修改)"
+echo "   面板模式: $HUD_MODE (Linux 可用 agy-start --gtk / agy-start --web 切换)"
 echo "   启动面板: agy-start"
 echo "   关闭面板: agy-stop   (彻底停用: agy-stop --all)"
 echo "   终端看板: agy-board -w"

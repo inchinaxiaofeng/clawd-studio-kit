@@ -39,7 +39,7 @@ COMMANDS = {
 }
 INBOX_FILES = ("inbox/assistant.py", "inbox/sync.py", "inbox/desk.py")
 FILES = ("todo", "agy-board", "agy-hud-web", "clawd-daily-recap", "session-tracker.py",
-         "clawd_daily_db.py", "clawd_sessions.py", "clawd_titles.py", "clawd_title_model.py",
+         "clawd_daily_db.py", "clawd_hud_core.py", "clawd_sessions.py", "clawd_titles.py", "clawd_title_model.py",
          "clawd_reports.py", "clawd_windows.py",
          "reports/app.js", "reports/style.css", "reports/index.html")
 

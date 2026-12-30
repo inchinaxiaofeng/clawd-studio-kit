@@ -7,6 +7,7 @@ import os
 import runpy
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -160,6 +161,20 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
             self.assertFalse((self.root / "opened").exists())
             with urlopen(self.url + "/api/reports", timeout=3) as response:
                 self.assertEqual(json.load(response)["reports"][0]["day"], self.db.today_str())
+
+    def test_missing_agy_copies_prompt_without_claiming_success(self):
+        recap = runpy.run_path(str(SCRIPTS / "clawd-daily-recap"))
+        self.html.parent.mkdir(exist_ok=True, parents=True)
+        self.html.write_text("private-report-body")
+        with patch("shutil.which",return_value=None), patch("os.access",return_value=False), \
+                patch("clawd_hud_core.copy_to_clipboard",return_value=True) as copied:
+            self.assertEqual(recap["trigger_antigravity_polish"](self.html,"2026-12-30"),"copied")
+        self.assertIn(str(self.html),copied.call_args.args[0])
+        self.assertNotIn("private-report-body",copied.call_args.args[0])
+        with patch("subprocess.run",return_value=subprocess.CompletedProcess([],3)):
+            ok, message = self.hud["run_report"]([], "polish", self.html, self.html.stat().st_mtime_ns)
+        self.assertFalse(ok)
+        self.assertIn("已复制",message)
 
     def test_polish(self):
         self.post("polish", 409)
@@ -350,6 +365,21 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
             current = self.hud["reconcile_sessions"]({"x": old}, 301)
         self.assertEqual(current["x"], new)
         self.assertEqual(json.loads(self.state.read_text())["sessions"]["x"], new)
+
+    def test_web_cards_do_not_expand_native_history(self):
+        now = time.time()
+        rows = {str(i): dict(id=str(i), status="DONE", updatedAt=now-300-i) for i in range(60)}
+        rows["codex:abc"] = dict(id="codex:abc", status="WAITING_FOR_APPROVAL",
+                                 updatedAt=now-999, workspace="team/project")
+        self.state.write_text(json.dumps({"sessions": rows}))
+        with urlopen(self.url + "/api/state?view=web", timeout=3) as response:
+            web = json.load(response)
+        self.assertEqual(len(web["sessions"]),51)
+        self.assertEqual(web["sessions"][0]["id"],"codex:abc")
+        self.assertEqual(web["sessionMeta"]["codex:abc"]["resumeCommand"],"codex resume abc")
+        self.assertEqual(web["sessionMeta"]["codex:abc"]["projectName"],"project")
+        self.assertEqual(len(self.hud["load_sessions"]()),11)
+        self.assertEqual(self.hud["session_meta"]({"id":"codex:bad;command"})["resumeCommand"],"")
 
     def test_report_errors(self):
         with patch.dict(self.hud["REPORT_STATE"], busy=True):

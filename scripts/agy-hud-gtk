@@ -1,0 +1,2156 @@
+#!/usr/bin/env python3
+"""Clawd Studio — Dual-Tab Desktop HUD (Antigravity Sessions + Daily Todo & Nagging).
+
+Features:
+- Segmented tabs: [会话] (Antigravity live monitor + click-to-focus) & [待办] (SQLite daily todos)
+- 10:40 daily planning reminder + deadline nagging (notify-send + coral card pulse)
+- Built-in 25m Pomodoro focus bar
+- Auto-syncs daily Markdown report to your configured daily directory (default ~/clawd-daily/YYYY-MM-DD.md)
+- Double-click header / chevron to collapse into a compact mini-capsule
+"""
+
+import fcntl
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+
+try:
+    gi.require_version("Wnck", "3.0")
+    from gi.repository import Wnck  # noqa: E402
+except Exception:
+    Wnck = None
+
+sys.path.insert(0, str(Path.home() / ".gemini" / "config" / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clawd_daily_db as db  # noqa: E402
+import clawd_hud_core as core  # noqa: E402
+try:
+    from clawd_sessions import ACTIVE, RECENT_FINISH, TERMINAL, CodexWaitMonitor, confirmed_finishes
+    CODEX_WAIT = CodexWaitMonitor()
+except Exception:
+    CODEX_WAIT = None
+    ACTIVE = ("RUNNING", "BG_WAIT", "WAITING_FOR_INPUT")
+    TERMINAL = ("DONE", "ERROR", "CANCELED")
+    RECENT_FINISH = 120
+    def confirmed_finishes(sessions, now, repair_shutdowns=False):
+        return {}
+
+CACHE_DIR = Path.home() / ".cache"
+STATE_FILE = CACHE_DIR / "agy-sessions.json"
+LOCK_FILE = CACHE_DIR / "agy-sessions.lock"
+POS_FILE = CACHE_DIR / "agy-chalkboard-pos.json"
+CLAWD_PREFS = Path.home() / ".config" / "clawd-on-desk" / "clawd-prefs.json"
+
+HUD_W = 382
+MINI_W = 324
+MINI_H = 44
+SHADOW_PAD = 14
+HEADER_H = 56
+PROGRESS_H = 30
+DESK_FILTER_H = 32
+CAND_H = 68
+POMO_H = 34
+PLAN_BANNER_H = 34
+ROW_H = 54
+ROW_GAP = 7
+FOOTER_H = 40
+MAX_LIST_H = 420
+
+STATUS_ORDER = {
+    "WAITING_FOR_INPUT": 0,
+    "RUNNING": 1,
+    "BG_WAIT": 2,
+    "ERROR": 3,
+    "DONE": 4,
+    "CANCELED": 5,
+    "IDLE": 6,
+}
+
+
+def fmt_elapsed_live(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"00:{s:02d}"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m:02d}:{s:02d}"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def fmt_ago(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s前"
+    m, _ = divmod(s, 60)
+    if m < 60:
+        return f"{m}m前"
+    h, _ = divmod(m, 60)
+    if h < 24:
+        return f"{h}h前"
+    d, _ = divmod(h, 24)
+    return f"{d}d前"
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+def reconcile_sessions(snapshot: dict, now: float) -> dict:
+    updates = confirmed_finishes(snapshot, now)
+    if not updates:
+        return snapshot
+    with LOCK_FILE.open("a", encoding="utf-8") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            current = data.get("sessions", {}) if isinstance(data, dict) else {}
+            unchanged = {k: v for k, v in updates.items() if current.get(k) == snapshot.get(k)}
+            if unchanged:
+                current.update(unchanged)
+                data["updatedAt"] = max(now, data.get("updatedAt", 0))
+                tmp = STATE_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, STATE_FILE)
+            return current
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def load_sessions() -> list:
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        sessions = {}
+
+    now = time.time()
+    try:
+        sessions = reconcile_sessions(sessions, now)
+    except (OSError, ValueError, KeyError):
+        pass
+    cutoff = now - 24 * 3600
+    items = [
+        it for it in sessions.values()
+        if it.get("status") in ACTIVE or it.get("updatedAt", 0) >= cutoff
+    ]
+
+    if CODEX_WAIT is not None:
+        CODEX_WAIT.apply(items, now=now)
+
+    def recent(item):
+        return item.get("status") in TERMINAL and item.get("statusSince", 0) >= now - RECENT_FINISH
+
+    items.sort(key=lambda it: -(it.get("updatedAt", 0)))
+    visible = [it for i, it in enumerate(items) if i < 50 or it.get("status") in ACTIVE or recent(it)]
+    visible.sort(key=core.session_sort_key)
+    return visible
+
+
+def mark_session_read(cid: str) -> None:
+    if not cid or not STATE_FILE.exists():
+        return
+    try:
+        with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
+                if cid in sessions and sessions[cid].get("unread"):
+                    sessions[cid]["unread"] = False
+                    tmp = STATE_FILE.with_suffix(".tmp")
+                    tmp.write_text(
+                        json.dumps({"updatedAt": time.time(), "sessions": sessions}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, STATE_FILE)
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def clear_finished_sessions() -> None:
+    if not STATE_FILE.exists():
+        return
+    try:
+        with open(LOCK_FILE, "w", encoding="utf-8") as lock_fp:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                sessions = data.get("sessions", {}) if isinstance(data, dict) else {}
+                kept = {k: v for k, v in sessions.items() if v.get("status") != "DONE"}
+                tmp = STATE_FILE.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps({"updatedAt": time.time(), "sessions": kept}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, STATE_FILE)
+            finally:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def focus_workspace_window(session: dict, event_time: int = 0) -> bool:
+    if Wnck is None:
+        return False
+    ws_raw = session.get("workspace") or ""
+    ws_path = session.get("workspacePath") or ""
+    candidates = []
+    if ws_path:
+        candidates.append(Path(ws_path).name)
+    if ws_raw and ws_raw != "-":
+        candidates.append(ws_raw.split("/")[-1])
+        candidates.append(ws_raw)
+    candidates = [c.strip().lower() for c in candidates if c and c.strip()]
+
+    try:
+        screen = Wnck.Screen.get_default()
+        if screen is None:
+            return False
+        screen.force_update()
+        windows = screen.get_windows()
+    except Exception:
+        return False
+
+    best_win = None
+    best_score = -1
+
+    for w in windows:
+        title = (w.get_name() or "").strip()
+        if not title or "Clawd Studio" in title or "Clawd on Desk" in title:
+            continue
+        t_low = title.lower()
+        is_ide = any(k in t_low for k in ("antigravity", "visual studio code", " - code"))
+        score = 0
+        for kw in candidates:
+            if f" - {kw} - " in t_low or t_low.endswith(f" - {kw}"):
+                score = max(score, 100 + (20 if is_ide else 0))
+            elif kw in t_low:
+                score = max(score, 50 + (20 if is_ide else 0))
+        if score == 0 and not candidates and is_ide:
+            score = 10
+        if score > best_score:
+            best_score = score
+            best_win = w
+
+    if best_win is None or best_score <= 0:
+        return False
+
+    ts = event_time or int(time.time())
+    try:
+        wspace = best_win.get_workspace()
+        if wspace is not None:
+            wspace.activate(ts)
+        if best_win.is_minimized():
+            best_win.unminimize(ts)
+        best_win.activate(ts)
+        return True
+    except Exception:
+        return False
+
+
+def get_pet_adjacent_pos() -> tuple:
+    try:
+        if CLAWD_PREFS.exists():
+            p = json.loads(CLAWD_PREFS.read_text(encoding="utf-8"))
+            px = int(p.get("x", 1520))
+            py = int(p.get("y", 80))
+            pw = int(p.get("savedPixelWidth", 184))
+            disp = p.get("positionDisplay", {}).get("workArea") or {}
+            dx = int(disp.get("x", 0))
+            dw = int(disp.get("width", 1920))
+            if px + pw + HUD_W + 20 <= dx + dw:
+                return (px + pw + 10, max(24, py))
+            return (max(dx + 16, px - HUD_W - 10), max(24, py))
+    except Exception:
+        pass
+    return (1720, 80)
+
+
+def load_saved_pos() -> tuple:
+    try:
+        if POS_FILE.exists():
+            d = json.loads(POS_FILE.read_text(encoding="utf-8"))
+            return (int(d["x"]), int(d["y"]))
+    except Exception:
+        pass
+    return get_pet_adjacent_pos()
+
+
+def save_pos(x: int, y: int) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        POS_FILE.write_text(json.dumps({"x": x, "y": y}), encoding="utf-8")
+    except Exception:
+        pass
+
+
+class QuickAddDialog(Gtk.Dialog):
+    """Compact warm-styled dialog to add or edit a daily task."""
+
+    def __init__(self, parent, existing: dict = None):
+        is_edit = existing is not None
+        super().__init__(
+            title="编辑待办任务" if is_edit else "添加今日待办",
+            transient_for=parent,
+            flags=0,
+        )
+        self.set_default_size(380, 155)
+        self.set_resizable(False)
+        self.set_keep_above(True)
+
+        self.add_button("取消", Gtk.ResponseType.CANCEL)
+        ok_btn = self.add_button("保存" if is_edit else "添加", Gtk.ResponseType.OK)
+        ok_btn.get_style_context().add_class("suggested-action")
+        self.set_default_response(Gtk.ResponseType.OK)
+
+        box = self.get_content_area()
+        box.set_spacing(8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(8)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
+
+        self.entry = Gtk.Entry()
+        self.entry.set_placeholder_text("任务内容，如：验证 FA3 流水线（支持内嵌 18:00 P0）")
+        self.entry.set_activates_default(True)
+        if is_edit:
+            self.entry.set_text(existing.get("title") or "")
+        box.pack_start(self.entry, False, False, 0)
+
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        lbl_p = Gtk.Label(label="优先级:")
+        self.prio_combo = Gtk.ComboBoxText()
+        for p in ("P0", "P1", "P2"):
+            self.prio_combo.append_text(p)
+        prio_idx = {"P0": 0, "P1": 1, "P2": 2}.get((existing or {}).get("priority", "P1"), 1)
+        self.prio_combo.set_active(prio_idx)
+
+        lbl_d = Gtk.Label(label="截止:")
+        self.due_entry = Gtk.Entry()
+        self.due_entry.set_placeholder_text("如 18:00（可选）")
+        self.due_entry.set_width_chars(12)
+        self.due_entry.set_activates_default(True)
+        if is_edit and existing.get("due_time"):
+            self.due_entry.set_text(existing["due_time"])
+
+        row.pack_start(lbl_p, False, False, 0)
+        row.pack_start(self.prio_combo, False, False, 0)
+        row.pack_start(lbl_d, False, False, 4)
+        row.pack_start(self.due_entry, True, True, 0)
+        box.pack_start(row, False, False, 0)
+
+        self.daily_check = Gtk.CheckButton(label="🔁 设为每日固定任务（次日自动重置为待办）")
+        if is_edit and existing.get("is_daily"):
+            self.daily_check.set_active(True)
+        box.pack_start(self.daily_check, False, False, 2)
+
+        self.show_all()
+
+    def get_values(self) -> tuple:
+        raw = self.entry.get_text().strip()
+        prio = self.prio_combo.get_active_text() or "P1"
+        due = self.due_entry.get_text().strip()
+        title, parsed_prio, parsed_due = db.parse_quick_input(raw, default_prio=prio)
+        return title, parsed_prio, (due or parsed_due), self.daily_check.get_active()
+
+
+class ClawdStudioWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.set_title("Clawd Studio · Antigravity")
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_app_paintable(True)
+        self.set_resizable(False)
+        self.stick()
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+
+        self.ui_prefs = core.load_ui_prefs()
+        self.theme_name = self.ui_prefs.get("theme", "warm")
+        self.size_mode = self.ui_prefs.get("size_mode", "compact")
+        self.title_enricher = core.SessionTitleEnricher()
+        self.desk = core.DeskBridge()
+        self.desk_filter = "all"
+        self.transitions = core.TransitionTracker()
+        self.sessions = self.title_enricher.enrich(load_sessions())
+        self.transitions.update(self.sessions)
+        self.todos = db.list_today_tasks()
+        if self.desk.available:
+            self.desk.refresh(force=True)
+        self.active_tab = "sessions"  # "sessions" or "todos"
+        self.collapsed = False
+        self.phase = 0.0
+        self.last_reload = time.time()
+        self.last_remind_check = 0.0
+        self.plan_needed = False
+        self.scroll_y = {"sessions": 0.0, "todos": 0.0}
+        self.max_scroll = {"sessions": 0.0, "todos": 0.0}
+
+        # Pomodoro state
+        self.pomo_task_id = None
+        self.pomo_task_title = ""
+        self.pomo_end_ts = 0.0
+
+        # Toast / flash state
+        self.toast_text = ""
+        self.toast_until = 0.0
+        self.flash_card_id = ""
+        self.flash_until = 0.0
+
+        # Pointer & drag state
+        self.pressing = False
+        self.moved = False
+        self.press_root = (0, 0)
+        self.drag_offset = (0, 0)
+
+        # Interactive hitboxes
+        self.header_rect = (0, 0, 0, 0)
+        self.tab_sessions_rect = (0, 0, 0, 0)
+        self.tab_todos_rect = (0, 0, 0, 0)
+        self.toggle_btn_rect = (0, 0, 0, 0)
+        self.footer_left_rect = (0, 0, 0, 0)
+        self.footer_mid_rect = (0, 0, 0, 0)
+        self.footer_right_rect = (0, 0, 0, 0)
+        self.pomo_stop_rect = (0, 0, 0, 0)
+        self.desk_filter_rects = []   # [(rect, filter_key)]
+        self.cand_rects = []          # [(card_rect, acc_rect, ign_rect, item_dict)]
+        self.session_card_rects = []  # [(rect, session_dict)]
+        self.todo_row_rects = []      # [(card_rect, check_rect, pomo_rect, todo_dict)]
+
+        self.hover_target = ""  # descriptive tag for cursor + hover style
+        self.hover_idx = -1
+
+        self.area = Gtk.DrawingArea()
+        self.area.set_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+        )
+        self.area.connect("draw", self.on_draw)
+        self.area.connect("button-press-event", self.on_button_press)
+        self.area.connect("button-release-event", self.on_button_release)
+        self.area.connect("motion-notify-event", self.on_motion)
+        self.area.connect("leave-notify-event", self.on_leave)
+        self.area.connect("scroll-event", self.on_scroll)
+        self.add(self.area)
+
+        self._update_size()
+        self._restore_monitor_position()
+
+        self.connect("key-press-event", self.on_key_press)
+        self.connect("destroy", Gtk.main_quit)
+        GLib.timeout_add(60, self.on_tick)
+
+    def _theme(self) -> dict:
+        return core.get_gtk_theme(self.theme_name)
+
+    def _panel_w(self) -> int:
+        return 468 if self.size_mode == "wide" else HUD_W
+
+    def _max_list_h(self) -> int:
+        return 520 if self.size_mode == "wide" else MAX_LIST_H
+
+    def _monitor_geom(self) -> tuple:
+        disp = Gdk.Display.get_default()
+        if disp is None:
+            return (0, 0, 1920, 1080, "default")
+        mon = disp.get_primary_monitor() or disp.get_monitor(0)
+        if self.get_window():
+            m2 = disp.get_monitor_at_window(self.get_window())
+            if m2 is not None:
+                mon = m2
+        g = mon.get_workarea()
+        return (g.x, g.y, g.width, g.height, f"{g.x}_{g.y}_{g.width}x{g.height}")
+
+    def _restore_monitor_position(self):
+        mx, my, mw, mh, mkey = self._monitor_geom()
+        sx, sy = core.get_monitor_position(self.ui_prefs, mkey)
+        if sx is not None and sy is not None and mx - 40 <= sx <= mx + mw - 40 and my - 20 <= sy <= my + mh - 40:
+            self.move(sx, sy)
+        else:
+            x, y = load_saved_pos()
+            self.move(x, y)
+
+    def _snap_and_save_pos(self):
+        mx, my, mw, mh, mkey = self._monitor_geom()
+        x, y = self.get_position()
+        w, h = self.get_size()
+        nx, ny = core.snap_window_position(x, y, w, h, mx, my, mw, mh, threshold=22)
+        self.move(nx, ny)
+        save_pos(nx, ny)
+        self.ui_prefs = core.set_monitor_position(self.ui_prefs, mkey, nx, ny)
+        core.save_ui_prefs(self.ui_prefs)
+
+    def _reset_to_top_center(self):
+        mx, my, mw, _, mkey = self._monitor_geom()
+        w, _ = self._calc_size()
+        nx, ny = mx + (mw - w) // 2, my + 8
+        self.move(nx, ny)
+        save_pos(nx, ny)
+        self.ui_prefs = core.set_monitor_position(self.ui_prefs, mkey, nx, ny)
+        core.save_ui_prefs(self.ui_prefs)
+
+    def _cycle_theme(self):
+        self.theme_name = core.next_theme(self.theme_name)
+        self.ui_prefs["theme"] = self.theme_name
+        core.save_ui_prefs(self.ui_prefs)
+        self._show_toast(f"🎨 主题：{core.THEME_LABELS.get(self.theme_name, self.theme_name)}")
+        self.area.queue_draw()
+
+    def _toggle_size_mode(self):
+        self.size_mode = "compact" if self.size_mode == "wide" else "wide"
+        self.ui_prefs["size_mode"] = self.size_mode
+        core.save_ui_prefs(self.ui_prefs)
+        self._update_size()
+        self._show_toast(f"↔ 面板尺寸：{core.SIZE_MODES[self.size_mode]['label']}")
+        self.area.queue_draw()
+
+    def on_key_press(self, widget, event):
+        if self.collapsed:
+            return False
+        key = Gdk.keyval_name(event.keyval)
+        ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if key == "Escape":
+            self._toggle_collapse()
+            return True
+        if key in ("Tab", "ISO_Left_Tab"):
+            self.active_tab = "todos" if self.active_tab == "sessions" else "sessions"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key == "1":
+            self.active_tab = "sessions"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key == "2":
+            self.active_tab = "todos"
+            self._update_size()
+            self.area.queue_draw()
+            return True
+        if ctrl and key in ("t", "T"):
+            self._cycle_theme()
+            return True
+        if ctrl and key in ("w", "W"):
+            self._toggle_size_mode()
+            return True
+        return False
+
+    def _has_active_session(self) -> bool:
+        return any(s.get("status") in ACTIVE for s in self.sessions)
+
+    def _has_nagging_todo(self) -> bool:
+        now = datetime.now()
+        return any(db.due_state(t, now) in ("soon", "overdue") for t in self.todos)
+
+    def _pomo_active(self) -> bool:
+        return self.pomo_end_ts > time.time()
+
+    def _measure_todo_title_height(self, title: str) -> int:
+        card_w = self._panel_w() - SHADOW_PAD * 2 - 28
+        max_w = card_w - 104
+        layout = self.area.create_pango_layout(title or "")
+        layout.set_font_description(Pango.FontDescription("Noto Sans CJK SC Medium 9.2"))
+        layout.set_width(int(max_w * Pango.SCALE))
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_height(-3)  # up to 3 wrapped lines
+        _, h_px = layout.get_pixel_size()
+        return max(18, min(58, h_px))
+
+    def _todo_card_height(self, todo: dict) -> int:
+        th = self._measure_todo_title_height(todo.get("title") or "")
+        return max(ROW_H, 8 + th + 26)
+
+    def _session_card_height(self, sess: dict) -> int:
+        _, prev = core.session_title_and_preview(sess)
+        return 74 if prev else 60
+
+    def _visible_todos(self) -> list:
+        if not self.desk.available:
+            return self.todos
+        return core.filter_todos_by_desk(
+            self.todos, self.desk.meta_by_id, self.desk_filter, self.desk.data.get("date", "")
+        )
+
+    def _calc_content_and_view_h(self, tab: str) -> tuple:
+        if tab == "sessions":
+            if not self.sessions:
+                content_h = ROW_H
+            else:
+                content_h = sum(self._session_card_height(s) for s in self.sessions) + max(0, len(self.sessions) - 1) * ROW_GAP
+        else:
+            cands = self.desk.data.get("items", []) if self.desk.available else []
+            vis_todos = self._visible_todos()
+            heights = [CAND_H] * len(cands) + [self._todo_card_height(t) for t in vis_todos]
+            if not heights:
+                content_h = ROW_H
+            else:
+                content_h = sum(heights) + max(0, len(heights) - 1) * ROW_GAP
+        view_h = min(content_h, self._max_list_h())
+        return content_h, view_h
+
+    def _calc_size(self) -> tuple:
+        if self.collapsed:
+            return (MINI_W + SHADOW_PAD * 2, MINI_H + SHADOW_PAD * 2)
+        extra = 0
+        if self._pomo_active():
+            extra += POMO_H + 6
+        if self.active_tab == "todos":
+            extra += PROGRESS_H
+            if self.desk.available:
+                extra += DESK_FILTER_H
+            if self.plan_needed:
+                extra += PLAN_BANNER_H + 6
+        content_h, view_h = self._calc_content_and_view_h(self.active_tab)
+        ms = max(0.0, float(content_h - view_h))
+        self.max_scroll[self.active_tab] = ms
+        if self.scroll_y[self.active_tab] > ms:
+            self.scroll_y[self.active_tab] = ms
+        body_h = view_h + 12 + extra
+        return (self._panel_w(), SHADOW_PAD * 2 + HEADER_H + body_h + FOOTER_H)
+
+    def on_scroll(self, widget, event):
+        if self.collapsed:
+            return False
+        tab = self.active_tab
+        ms = self.max_scroll.get(tab, 0.0)
+        if ms <= 0:
+            return False
+        delta = 0.0
+        if event.direction == Gdk.ScrollDirection.UP:
+            delta = -42.0
+        elif event.direction == Gdk.ScrollDirection.DOWN:
+            delta = 42.0
+        elif event.direction == Gdk.ScrollDirection.SMOOTH:
+            ok, dx, dy = event.get_scroll_deltas()
+            if ok:
+                delta = dy * 38.0
+        if delta != 0.0:
+            cur = self.scroll_y.get(tab, 0.0)
+            nxt = max(0.0, min(ms, cur + delta))
+            if nxt != cur:
+                self.scroll_y[tab] = nxt
+                self.area.queue_draw()
+            return True
+        return False
+
+    def _update_size(self) -> None:
+        w, h = self._calc_size()
+        cur_w, cur_h = self.get_size()
+        if cur_w != w or cur_h != h:
+            self.set_size_request(w, h)
+            self.resize(w, h)
+
+    def _toggle_collapse(self) -> None:
+        self.collapsed = not self.collapsed
+        self.hover_target = ""
+        self.hover_idx = -1
+        self._update_size()
+        self.area.queue_draw()
+
+    def _show_toast(self, text: str, seconds: float = 2.5) -> None:
+        self.toast_text = text
+        self.toast_until = time.time() + seconds
+        self.area.queue_draw()
+
+    def _start_pomo(self, task: dict) -> None:
+        self.pomo_task_id = task["id"]
+        self.pomo_task_title = task["title"]
+        self.pomo_end_ts = time.time() + 25 * 60
+        self._update_size()
+        self.area.queue_draw()
+
+    def _stop_pomo(self, completed: bool = False) -> None:
+        tid = self.pomo_task_id
+        title = self.pomo_task_title
+        self.pomo_task_id = None
+        self.pomo_task_title = ""
+        self.pomo_end_ts = 0.0
+        if completed and tid is not None:
+            db.increment_pomo(tid)
+            self.todos = db.list_today_tasks()
+            db.send_desktop_notify(
+                "🍅 25 分钟专注完成！",
+                f"已完成一轮专注：{title}，休息 5 分钟吧！",
+                urgency="normal",
+            )
+            self._show_toast("🍅 专注完成 +1")
+        self._update_size()
+        self.area.queue_draw()
+
+    def _open_add_dialog(self) -> None:
+        dlg = QuickAddDialog(self)
+        resp = dlg.run()
+        if resp == Gtk.ResponseType.OK:
+            title, prio, due, is_daily = dlg.get_values()
+            if title:
+                db.add_task(title, prio, due, is_daily=is_daily)
+                self.todos = db.list_today_tasks()
+                self.plan_needed = False
+                self.active_tab = "todos"
+                self._update_size()
+                self._show_toast("🔁 已添加每日任务" if is_daily else "✔ 已添加并同步日报")
+        dlg.destroy()
+
+    def _open_edit_dialog(self, todo: dict) -> None:
+        dlg = QuickAddDialog(self, existing=todo)
+        resp = dlg.run()
+        if resp == Gtk.ResponseType.OK:
+            title, prio, due, is_daily = dlg.get_values()
+            if title:
+                db.update_task(todo["id"], title, prio, due, is_daily)
+                self.todos = db.list_today_tasks()
+                self._update_size()
+                self._show_toast("✔ 已更新任务")
+        dlg.destroy()
+
+    def _open_daily_report(self) -> None:
+        path = db.export_daily_markdown()
+        opener = shutil.which("code") or shutil.which("xdg-open")
+        if opener:
+            subprocess.Popen([opener, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._show_toast(f"📝 已打开 {path.name}")
+
+    def _open_daily_html(self) -> None:
+        html_path = db.DAILY_DIR / f"{db.today_str()}.html"
+        if not html_path.exists():
+            self._run_codex_recap_async()
+            return
+        opener = shutil.which("xdg-open") or shutil.which("code")
+        if opener:
+            subprocess.Popen([opener, str(html_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._show_toast(f"🌐 已打开 {html_path.name}")
+
+    def _run_codex_recap_async(self) -> None:
+        recap_bin = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+        if recap_bin.exists():
+            subprocess.Popen([str(recap_bin), "--open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._show_toast("✨ Codex 总结中，完成后自动打开日报…", seconds=4.5)
+
+    def _run_agy_polish_async(self) -> None:
+        recap_bin = Path.home() / ".local" / "bin" / "clawd-daily-recap"
+        if recap_bin.exists():
+            subprocess.Popen([str(recap_bin), "--polish-only", "--open"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._show_toast("🎨 已派发 Antigravity 润色与论文检索…", seconds=4.5)
+
+    def on_tick(self) -> bool:
+        now = time.time()
+        reloaded = False
+
+        # Check Pomodoro completion
+        if self.pomo_task_id is not None and now >= self.pomo_end_ts:
+            self._stop_pomo(completed=True)
+
+        # Reload sessions + todos every 0.8s
+        if now - self.last_reload >= 0.8:
+            self.sessions = self.title_enricher.enrich(load_sessions())
+            self.transitions.update(self.sessions, now)
+            self.todos = db.list_today_tasks()
+            if self.desk.available:
+                self.desk.refresh(min_interval=55.0 if self.collapsed else 12.0)
+            self._update_size()
+            self.last_reload = now
+            reloaded = True
+
+        # Check 10:40 planning + deadline nagging every 15s
+        if now - self.last_remind_check >= 15.0:
+            res = db.check_and_fire_reminders()
+            self.plan_needed = res.get("plan_needed", False)
+            if res.get("nagged_ids"):
+                self.todos = db.list_today_tasks()
+            self._update_size()
+            self.last_remind_check = now
+            reloaded = True
+
+        flashes = self.transitions.active_flashes(now)
+        need_anim = (
+            self._has_active_session()
+            or self._has_nagging_todo()
+            or self._pomo_active()
+            or any(flashes.values())
+            or now < self.flash_until
+            or now < self.toast_until
+        )
+        if need_anim:
+            self.phase = (self.phase + 0.14) % (2 * math.pi * 100)
+            self.area.queue_draw()
+        elif reloaded:
+            self.phase = (self.phase + 0.2) % (2 * math.pi * 100)
+            self.area.queue_draw()
+        return True
+
+    def _in_rect(self, x, y, rect) -> bool:
+        rx, ry, rw, rh = rect
+        return rx <= x <= rx + rw and ry <= y <= ry + rh
+
+    def on_button_press(self, widget, event):
+        if event.button == 3:
+            # Right-click on a session card -> session context menu
+            if not self.collapsed and self.active_tab == "sessions":
+                for card_r, sess in self.session_card_rects:
+                    if self._in_rect(event.x, event.y, card_r):
+                        self._show_session_menu(event, sess)
+                        return True
+            # Right-click on a todo card -> task context menu
+            if not self.collapsed and self.active_tab == "todos":
+                for card_r, _, _, todo in self.todo_row_rects:
+                    if self._in_rect(event.x, event.y, card_r):
+                        self._show_todo_menu(event, todo)
+                        return True
+            self._show_context_menu(event)
+            return True
+
+        if event.button == 1:
+            if event.type == Gdk.EventType._2BUTTON_PRESS:
+                if self.collapsed or self._in_rect(event.x, event.y, self.header_rect):
+                    if not (
+                        self._in_rect(event.x, event.y, self.tab_sessions_rect)
+                        or self._in_rect(event.x, event.y, self.tab_todos_rect)
+                    ):
+                        self._toggle_collapse()
+                        self.pressing = False
+                        return True
+            if self._in_rect(event.x, event.y, self.toggle_btn_rect):
+                self._toggle_collapse()
+                return True
+            if not self.collapsed:
+                if self._in_rect(event.x, event.y, self.tab_sessions_rect):
+                    self.active_tab = "sessions"
+                    self._update_size()
+                    self.area.queue_draw()
+                    return True
+                if self._in_rect(event.x, event.y, self.tab_todos_rect):
+                    self.active_tab = "todos"
+                    self._update_size()
+                    self.area.queue_draw()
+                    return True
+                if self._pomo_active() and self._in_rect(event.x, event.y, self.pomo_stop_rect):
+                    self._stop_pomo(completed=False)
+                    return True
+                if self._in_rect(event.x, event.y, self.footer_left_rect):
+                    if self.active_tab == "todos":
+                        self._open_add_dialog()
+                        return True
+                if self._in_rect(event.x, event.y, self.footer_mid_rect):
+                    self._show_toast(self.desk.open_local_page())
+                    return True
+                if self._in_rect(event.x, event.y, self.footer_right_rect):
+                    if self.active_tab == "sessions":
+                        clear_finished_sessions()
+                        self.sessions = self.title_enricher.enrich(load_sessions())
+                        self._update_size()
+                        self.area.queue_draw()
+                    else:
+                        self._open_daily_report()
+                    return True
+                if self.active_tab == "todos":
+                    for rect, fkey in self.desk_filter_rects:
+                        if self._in_rect(event.x, event.y, rect):
+                            self.desk_filter = fkey
+                            self.scroll_y["todos"] = 0.0
+                            self._update_size()
+                            self.area.queue_draw()
+                            return True
+                    for card_r, acc_r, ign_r, item in self.cand_rects:
+                        if self._in_rect(event.x, event.y, acc_r):
+                            self.desk.accept(item.get("source", ""), item.get("version", ""))
+                            self.todos = db.list_today_tasks()
+                            self._update_size()
+                            self._show_toast("✔ 已加入待办")
+                            return True
+                        if self._in_rect(event.x, event.y, ign_r):
+                            self.desk.ignore(item.get("source", ""), item.get("version", ""))
+                            self._update_size()
+                            self._show_toast("已忽略该候选")
+                            return True
+                        if self._in_rect(event.x, event.y, card_r) and item.get("url"):
+                            self._show_toast(self.desk.open_source_url(item["url"]))
+                            return True
+
+            self.pressing = True
+            self.moved = False
+            self.press_root = (event.x_root, event.y_root)
+            win_x, win_y = self.get_position()
+            self.drag_offset = (event.x_root - win_x, event.y_root - win_y)
+            return True
+        return False
+
+    def on_button_release(self, widget, event):
+        if event.button == 1 and self.pressing:
+            self.pressing = False
+            if self.moved:
+                self._snap_and_save_pos()
+            elif not self.collapsed:
+                if self.active_tab == "sessions":
+                    for rect, sess in self.session_card_rects:
+                        if self._in_rect(event.x, event.y, rect):
+                            mark_session_read(sess.get("id", ""))
+                            sess["unread"] = False
+                            if focus_workspace_window(sess, event.time):
+                                self.flash_card_id = sess.get("id", "")
+                                self.flash_until = time.time() + 0.35
+                            self.area.queue_draw()
+                            break
+                else:
+                    for card_r, check_r, pomo_r, todo in self.todo_row_rects:
+                        if self._in_rect(event.x, event.y, pomo_r) and todo["status"] == "todo":
+                            self._start_pomo(todo)
+                            break
+                        if self._in_rect(event.x, event.y, check_r) or self._in_rect(event.x, event.y, card_r):
+                            db.toggle_task(todo["id"])
+                            self.todos = db.list_today_tasks()
+                            self._update_size()
+                            self.area.queue_draw()
+                            break
+            return True
+        return False
+
+    def on_motion(self, widget, event):
+        if self.pressing:
+            dx = abs(event.x_root - self.press_root[0])
+            dy = abs(event.y_root - self.press_root[1])
+            if dx > 4 or dy > 4:
+                self.moved = True
+            if self.moved:
+                nx = int(event.x_root - self.drag_offset[0])
+                ny = int(event.y_root - self.drag_offset[1])
+                self.move(nx, ny)
+                return True
+
+        target = ""
+        idx = -1
+        if self._in_rect(event.x, event.y, self.toggle_btn_rect):
+            target = "toggle"
+        elif not self.collapsed:
+            if self._in_rect(event.x, event.y, self.tab_sessions_rect):
+                target = "tab_sessions"
+            elif self._in_rect(event.x, event.y, self.tab_todos_rect):
+                target = "tab_todos"
+            elif self._pomo_active() and self._in_rect(event.x, event.y, self.pomo_stop_rect):
+                target = "pomo_stop"
+            elif self.active_tab == "todos" and self._in_rect(event.x, event.y, self.footer_left_rect):
+                target = "footer_left"
+            elif self._in_rect(event.x, event.y, self.footer_mid_rect):
+                target = "footer_mid"
+            elif self._in_rect(event.x, event.y, self.footer_right_rect):
+                target = "footer_right"
+            elif self.active_tab == "sessions":
+                for i, (rect, _) in enumerate(self.session_card_rects):
+                    if self._in_rect(event.x, event.y, rect):
+                        target, idx = "session_card", i
+                        break
+            else:
+                for i, (card_r, _, pomo_r, todo) in enumerate(self.todo_row_rects):
+                    if self._in_rect(event.x, event.y, pomo_r) and todo["status"] == "todo":
+                        target, idx = "todo_pomo", i
+                        break
+                    if self._in_rect(event.x, event.y, card_r):
+                        target, idx = "todo_card", i
+                        break
+
+        if target != self.hover_target or idx != self.hover_idx:
+            self.hover_target = target
+            self.hover_idx = idx
+            cursor = Gdk.Cursor.new_from_name(self.get_display(), "pointer" if target else "default")
+            if self.get_window():
+                self.get_window().set_cursor(cursor)
+            # Full-text tooltip on hover for long tasks/sessions
+            tip = None
+            if target in ("todo_card", "todo_pomo") and 0 <= idx < len(self.todo_row_rects):
+                t = self.todo_row_rects[idx][3]
+                meta_parts = [f"[{t.get('priority', 'P1')}]"]
+                if t.get("due_time"):
+                    meta_parts.append(f"截止 {t['due_time']}")
+                if t.get("is_daily"):
+                    meta_parts.append("🔁 每日固定")
+                elif (t.get("created_at") or "")[:10] < db.today_str():
+                    meta_parts.append(f"↪ 顺延自 {(t.get('created_at') or '')[:10]}")
+                tip = f"{t.get('title', '')}\n" + " · ".join(meta_parts)
+            elif target == "session_card" and 0 <= idx < len(self.session_card_rects):
+                s = self.session_card_rects[idx][1]
+                ttl, prev = core.session_title_and_preview(s)
+                cinfo = core.client_info(s)
+                proj = core.project_short_name(s) or "-"
+                tip = f"{cinfo['label']} · {proj}\n{ttl}" + (f"\n{prev}" if prev else "")
+            self.area.set_tooltip_text(tip)
+            self.area.queue_draw()
+        return False
+
+    def on_leave(self, widget, event):
+        if self.hover_target or self.hover_idx != -1:
+            self.hover_target = ""
+            self.hover_idx = -1
+            if self.get_window():
+                self.get_window().set_cursor(None)
+            self.area.queue_draw()
+        return False
+
+    def _show_session_menu(self, event, sess: dict):
+        menu = Gtk.Menu()
+        i_read = Gtk.MenuItem(label="✔ 标为已读")
+        i_read.connect("activate", lambda *_: (mark_session_read(sess.get("id", "")), sess.__setitem__("unread", False), self.area.queue_draw()))
+        menu.append(i_read)
+
+        cmd = core.resume_command_for_session(sess)
+        i_copy = Gtk.MenuItem(label="📋 复制恢复命令")
+        i_copy.connect("activate", lambda *_: self._show_toast("📋 已复制恢复命令" if core.copy_to_clipboard(cmd) else "复制失败"))
+        menu.append(i_copy)
+
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def _show_todo_menu(self, event, todo: dict):
+        menu = Gtk.Menu()
+        i_edit = Gtk.MenuItem(label="✏️ 查看 / 编辑任务")
+        i_edit.connect("activate", lambda *_: self._open_edit_dialog(todo))
+        menu.append(i_edit)
+
+        if todo["status"] == "todo":
+            i_pomo = Gtk.MenuItem(label="🍅 开始 25 分钟专注")
+            i_pomo.connect("activate", lambda *_: self._start_pomo(todo))
+            menu.append(i_pomo)
+
+            i_snz = Gtk.MenuItem(label="⏰ 15 分钟后再催我")
+            i_snz.connect("activate", lambda *_: self._snooze_todo(todo["id"], 15))
+            menu.append(i_snz)
+
+        i_tog = Gtk.MenuItem(label="✔ 标记为已完成" if todo["status"] == "todo" else "↩ 恢复为待办")
+        i_tog.connect("activate", lambda *_: self._toggle_todo_id(todo["id"]))
+        menu.append(i_tog)
+
+        if self.desk.available:
+            dmeta = self.desk.meta_by_id.get(todo["id"]) or {}
+            is_f = bool(dmeta.get("following"))
+            i_fol = Gtk.MenuItem(label="☆ 取消跟进" if is_f else "⭐ 标记跟进")
+            i_fol.connect("activate", lambda *_: (self.desk.toggle_follow(todo["id"]), self._update_size(), self._show_toast("已取消跟进" if is_f else "⭐ 已加入跟进中")))
+            menu.append(i_fol)
+            if dmeta.get("url"):
+                i_url = Gtk.MenuItem(label="🔗 打开原文链接")
+                i_url.connect("activate", lambda *_, u=dmeta["url"]: self._show_toast(self.desk.open_source_url(u)))
+                menu.append(i_url)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        i_del = Gtk.MenuItem(label="🗑 删除这条任务")
+        i_del.connect("activate", lambda *_: self._delete_todo_id(todo["id"]))
+        menu.append(i_del)
+
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def _snooze_todo(self, tid: int, mins: int):
+        db.snooze_task(tid, mins)
+        self.todos = db.list_today_tasks()
+        self._show_toast(f"⏰ 已推迟 {mins} 分钟提醒")
+
+    def _toggle_todo_id(self, tid: int):
+        db.toggle_task(tid)
+        self.todos = db.list_today_tasks()
+        self._update_size()
+        self.area.queue_draw()
+
+    def _delete_todo_id(self, tid: int):
+        db.delete_task(tid)
+        self.todos = db.list_today_tasks()
+        self._update_size()
+        self.area.queue_draw()
+
+    def _show_context_menu(self, event):
+        menu = Gtk.Menu()
+        toggle_label = "展开完整面板" if self.collapsed else "折叠为迷你胶囊"
+        actions = [
+            ("➕ 添加今日任务", self._open_add_dialog),
+            ("🌐 打开今日可视化日报 (HTML)", self._open_daily_html),
+            ("🎨 派发 Antigravity 润色与前沿检索", self._run_agy_polish_async),
+            ("📝 打开今日日报 (Markdown)", self._open_daily_report),
+            ("✨ 立即用 Codex 总结今日", self._run_codex_recap_async),
+            (toggle_label, self._toggle_collapse),
+            (f"🎨 切换主题 (Ctrl+T)：{core.THEME_LABELS.get(self.theme_name, self.theme_name)}", self._cycle_theme),
+            (f"↔ 切换窗口尺寸 (Ctrl+W)：{core.SIZE_MODES[self.size_mode]['label']}", self._toggle_size_mode),
+            ("⬆ 移回屏幕顶部居中", self._reset_to_top_center),
+            ("📌 贴回桌宠旁边", self._snap_to_pet),
+            ("🧹 清理已完成任务", self._clear_current_done),
+        ]
+        if self.desk.available:
+            actions.insert(1, ("📊 打开本地待办台账 / 工作总结", lambda: self._show_toast(self.desk.open_local_page())))
+        for label, cb in actions:
+            item = Gtk.MenuItem(label=label)
+            item.connect("activate", lambda *_, fn=cb: fn())
+            menu.append(item)
+        menu.append(Gtk.SeparatorMenuItem())
+        item_quit = Gtk.MenuItem(label="关闭面板")
+        item_quit.connect("activate", lambda *_: Gtk.main_quit())
+        menu.append(item_quit)
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def _snap_to_pet(self):
+        x, y = get_pet_adjacent_pos()
+        self.move(x, y)
+        save_pos(x, y)
+
+    def _clear_current_done(self):
+        if self.active_tab == "sessions":
+            clear_finished_sessions()
+            self.sessions = load_sessions()
+        else:
+            db.clear_completed_today()
+            self.todos = db.list_today_tasks()
+        self._update_size()
+        self.area.queue_draw()
+
+    def _measure_text_w(self, cr, text, font_desc) -> float:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription(font_desc))
+        layout.set_text(text, -1)
+        w_px, _ = layout.get_pixel_size()
+        return float(w_px)
+
+    def _draw_text(
+        self, cr, text, x, y, font_desc, color, max_w=None, align="left", letter_spacing=0, strikethrough=False, max_lines=1
+    ):
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription(font_desc))
+        layout.set_text(text, -1)
+        attrs = Pango.AttrList()
+        if letter_spacing:
+            attrs.insert(Pango.attr_letter_spacing_new(letter_spacing))
+        if strikethrough:
+            attrs.insert(Pango.attr_strikethrough_new(True))
+        layout.set_attributes(attrs)
+        if max_w is not None:
+            layout.set_width(int(max_w * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+            if max_lines > 1:
+                layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+                layout.set_height(-max_lines)
+        if align == "right":
+            layout.set_alignment(Pango.Alignment.RIGHT)
+        elif align == "center":
+            layout.set_alignment(Pango.Alignment.CENTER)
+        cr.set_source_rgba(*color)
+        cr.move_to(x, y)
+        PangoCairo.show_layout(cr, layout)
+        cr.new_path()
+
+    def _draw_clawd_mascot(self, cr, x, y, active, scale=1.0):
+        cr.save()
+        bob = math.sin(self.phase * 1.1) * 1.6 if active else 0.0
+        cr.translate(x, y + bob)
+        cr.scale(scale, scale)
+        cr.set_source_rgba(0.851, 0.467, 0.341, 1.0)
+        rounded_rect(cr, 4, 2, 18, 12, 3.2)
+        cr.fill()
+        rounded_rect(cr, 0.5, 5.5, 3.5, 5.5, 1.2)
+        rounded_rect(cr, 22, 5.5, 3.5, 5.5, 1.2)
+        cr.fill()
+        for lx in (6, 10.2, 14.3, 18.2):
+            rounded_rect(cr, lx, 13.5, 2.5, 4.2, 1.0)
+            cr.fill()
+        cr.set_source_rgba(0.122, 0.118, 0.114, 1.0)
+        if active:
+            rounded_rect(cr, 8.5, 6.2, 2.2, 2.8, 0.8)
+            rounded_rect(cr, 15.3, 6.2, 2.2, 2.8, 0.8)
+            cr.fill()
+        else:
+            cr.set_line_width(1.5)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.arc(9.6, 8.2, 2.0, math.pi, 2 * math.pi)
+            cr.stroke()
+            cr.arc(16.4, 8.2, 2.0, math.pi, 2 * math.pi)
+            cr.stroke()
+        cr.restore()
+
+    def _draw_spinner(self, cr, cx, cy, color, radius=7.0):
+        cr.save()
+        cr.arc(cx, cy, radius, 0, 2 * math.pi)
+        cr.set_source_rgba(color[0], color[1], color[2], 0.22)
+        cr.set_line_width(2.0)
+        cr.stroke()
+        a0 = self.phase * 1.45
+        cr.arc(cx, cy, radius, a0, a0 + 1.85)
+        cr.set_source_rgba(color[0], color[1], color[2], 1.0)
+        cr.set_line_width(2.2)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.stroke()
+        cr.restore()
+
+    def _draw_mini_capsule(self, cr, w, h):
+        th = self._theme()
+        x = SHADOW_PAD
+        y = SHADOW_PAD
+        pw = w - SHADOW_PAD * 2
+        ph = h - SHADOW_PAD * 2
+        r = ph / 2.0
+        active = self._has_active_session() or self._pomo_active()
+        waiting_cnt = sum(1 for s in self.sessions if s.get("status") == "WAITING_FOR_INPUT")
+        running_cnt = sum(1 for s in self.sessions if s.get("status") in ACTIVE)
+        done_sess_cnt = sum(1 for s in self.sessions if s.get("status") == "DONE")
+        unread_cnt = sum(1 for s in self.sessions if s.get("unread"))
+        todo_rem = sum(1 for t in self.todos if t["status"] == "todo")
+        cands_cnt = len(self.desk.data.get("items", [])) if self.desk.available else 0
+        flashes = self.transitions.active_flashes()
+
+        self.header_rect = (x, y, pw, ph)
+        self.tab_sessions_rect = (0, 0, 0, 0)
+        self.tab_todos_rect = (0, 0, 0, 0)
+        self.session_card_rects = []
+        self.todo_row_rects = []
+
+        for i in range(5, 0, -1):
+            rounded_rect(cr, x - i + 1, y - i + 3, pw + i * 2, ph + i * 2, r + i)
+            cr.set_source_rgba(*th["shadow"])
+            cr.fill()
+
+        rounded_rect(cr, x, y, pw, ph, r)
+        cr.set_source_rgba(*th["pill_bg"])
+        cr.fill()
+
+        # Transition-only brief flash highlight (no false alarms on startup or routine polls)
+        if flashes.get("waiting") or flashes.get("unread") or flashes.get("running"):
+            flash_col = th["amber"] if flashes.get("waiting") else th["accent"]
+            rounded_rect(cr, x, y, pw, ph, r)
+            cr.set_source_rgba(flash_col[0], flash_col[1], flash_col[2], 0.16)
+            cr.fill()
+            border_col = (flash_col[0], flash_col[1], flash_col[2], 0.85)
+            border_w = 1.8
+        elif waiting_cnt > 0:
+            border_col = (th["amber"][0], th["amber"][1], th["amber"][2], 0.78)
+            border_w = 1.5
+        else:
+            border_col = (th["accent"][0], th["accent"][1], th["accent"][2], 0.48 if active else 0.28)
+            border_w = 1.2
+
+        rounded_rect(cr, x + 0.5, y + 0.5, pw - 1, ph - 1, r)
+        cr.set_source_rgba(*border_col)
+        cr.set_line_width(border_w)
+        cr.stroke()
+
+        self._draw_clawd_mascot(cr, x + 12, y + 13, active, scale=0.85)
+
+        cand_suffix = f" · ✉{cands_cnt}" if cands_cnt > 0 else ""
+        if self._pomo_active():
+            rem = max(0, int(self.pomo_end_ts - time.time()))
+            label = f"🍅 {rem // 60:02d}:{rem % 60:02d} · {running_cnt} 运行 · ✔ {done_sess_cnt}"
+            col = th["accent"]
+        elif waiting_cnt > 0:
+            label = f"? {waiting_cnt} 待回复 · {running_cnt} 活跃 · {todo_rem} 待办{cand_suffix}"
+            col = th["amber"]
+        elif running_cnt > 0:
+            unr = f" · ✦{unread_cnt}待看" if unread_cnt else f" · ✔{done_sess_cnt}完成"
+            label = f"● {running_cnt} 运行{unr} · {todo_rem} 待办{cand_suffix}"
+            col = th["accent"]
+        elif unread_cnt > 0:
+            label = f"✦ {unread_cnt} 待看 · ✔ {done_sess_cnt} 完成 · {todo_rem} 待办{cand_suffix}"
+            col = th["accent"]
+        else:
+            label = f"✔ {done_sess_cnt} 完成 · {todo_rem} 待办{cand_suffix}"
+            col = th["green"] if todo_rem == 0 else th["text_primary"]
+
+        self._draw_text(cr, label, x + 44, y + 13, "Noto Sans CJK SC Bold 8.6", col, max_w=pw - 78)
+
+        tx = x + pw - 28
+        ty = y + 10
+        self.toggle_btn_rect = (tx - 2, ty - 2, 24, 24)
+        if self.hover_target == "toggle":
+            cr.new_path()
+            cr.arc(tx + 10, ty + 12, 10, 0, 2 * math.pi)
+            cr.set_source_rgba(*th["accent"][:3], 0.16)
+            cr.fill()
+        cr.new_path()
+        cr.move_to(tx + 6, ty + 10)
+        cr.line_to(tx + 10, ty + 14.5)
+        cr.line_to(tx + 14, ty + 10)
+        cr.set_source_rgba(*th["text_secondary"])
+        cr.set_line_width(1.7)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+    def on_draw(self, widget, cr):
+        cr.set_antialias(cairo.ANTIALIAS_BEST)
+        w = widget.get_allocated_width()
+        h = widget.get_allocated_height()
+
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+
+        if self.collapsed:
+            self._draw_mini_capsule(cr, w, h)
+            return False
+
+        x = SHADOW_PAD
+        y = SHADOW_PAD
+        pw = w - SHADOW_PAD * 2
+        ph = h - SHADOW_PAD * 2
+        active = self._has_active_session() or self._pomo_active()
+        self.header_rect = (x, y, pw, HEADER_H)
+        self.session_card_rects = []
+        self.todo_row_rects = []
+        self.desk_filter_rects = []
+        self.cand_rects = []
+
+        # Shadow
+        th = self._theme()
+        for i in range(6, 0, -1):
+            rounded_rect(cr, x - i + 1, y - i + 4, pw + i * 2, ph + i * 2, 16 + i)
+            cr.set_source_rgba(*th["shadow"])
+            cr.fill()
+
+        # Themed panel surface (warm alabaster / studio dark / liquid glass)
+        bg_grad = cairo.LinearGradient(x, y, x, y + ph)
+        bg_grad.add_color_stop_rgba(0.0, *th["bg"])
+        bg_grad.add_color_stop_rgba(1.0, *th["bg_bot"])
+        rounded_rect(cr, x, y, pw, ph, 16)
+        cr.set_source(bg_grad)
+        cr.fill()
+
+        cr.save()
+        rounded_rect(cr, x, y, pw, ph, 16)
+        cr.clip()
+
+        if self.theme_name == "warm":
+            g1 = cairo.RadialGradient(x + pw * 0.92, y + 10, 6, x + pw * 0.92, y + 10, 175)
+            g1.add_color_stop_rgba(0.0, 0.922, 0.659, 0.502, 0.09)
+            g1.add_color_stop_rgba(1.0, 0.922, 0.659, 0.502, 0.0)
+            cr.set_source(g1)
+            cr.paint()
+
+            g2 = cairo.RadialGradient(x + 24, y + ph - 10, 6, x + 24, y + ph - 10, 180)
+            g2.add_color_stop_rgba(0.0, 0.851, 0.467, 0.341, 0.07)
+            g2.add_color_stop_rgba(1.0, 0.851, 0.467, 0.341, 0.0)
+            cr.set_source(g2)
+            cr.paint()
+        elif self.theme_name == "glass":
+            sheen = cairo.LinearGradient(x, y, x, y + 48)
+            sheen.add_color_stop_rgba(0.0, 1.0, 1.0, 1.0, 0.42)
+            sheen.add_color_stop_rgba(1.0, 1.0, 1.0, 1.0, 0.0)
+            cr.rectangle(x, y, pw, 48)
+            cr.set_source(sheen)
+            cr.fill()
+
+        top_bar = cairo.LinearGradient(x, y, x + pw, y)
+        if self.theme_name == "warm":
+            top_bar.add_color_stop_rgb(0.0, 0.851, 0.420, 0.263)
+            top_bar.add_color_stop_rgb(0.70, 0.910, 0.643, 0.353)
+            top_bar.add_color_stop_rgb(1.0, 0.941, 0.788, 0.529)
+            cr.rectangle(x, y, pw, 2.2)
+        else:
+            top_bar.add_color_stop_rgb(0.0, 0.851, 0.467, 0.341)
+            top_bar.add_color_stop_rgb(0.55, 0.961, 0.620, 0.043)
+            top_bar.add_color_stop_rgb(1.0, 0.992, 0.878, 0.278)
+            cr.rectangle(x, y, pw, 3.0)
+        cr.set_source(top_bar)
+        cr.fill()
+        cr.restore()
+
+        rounded_rect(cr, x + 0.5, y + 0.5, pw - 1, ph - 1, 16)
+        cr.set_source_rgba(*th["border"])
+        cr.set_line_width(1.1)
+        cr.stroke()
+
+        # Header: Mascot + Title + Segmented Tabs + Collapse chevron
+        running_cnt = sum(1 for s in self.sessions if s.get("status") in ACTIVE)
+        done_sess_cnt = sum(1 for s in self.sessions if s.get("status") == "DONE")
+        unread_cnt = sum(1 for s in self.sessions if s.get("unread"))
+        todo_rem = sum(1 for t in self.todos if t["status"] == "todo")
+
+        self._draw_clawd_mascot(cr, x + 14, y + 19, active, scale=0.92)
+        self._draw_text(
+            cr,
+            "CLAWD STUDIO",
+            x + 44,
+            y + 20,
+            "Noto Sans CJK SC Bold 9",
+            th["text_primary"],
+            letter_spacing=900,
+        )
+
+        # Collapse chevron on far right
+        tx = x + pw - 26
+        ty = y + 17
+        self.toggle_btn_rect = (tx - 3, ty - 2, 22, 24)
+        if self.hover_target == "toggle":
+            cr.new_path()
+            cr.arc(tx + 8, ty + 11, 10, 0, 2 * math.pi)
+            cr.set_source_rgba(*th["accent"][:3], 0.14)
+            cr.fill()
+        cr.new_path()
+        cr.move_to(tx + 4.5, ty + 13)
+        cr.line_to(tx + 8, ty + 9)
+        cr.line_to(tx + 11.5, ty + 13)
+        cr.set_source_rgba(*th["text_secondary"])
+        cr.set_line_width(1.6)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.stroke()
+
+        # Segmented Tab Control: [会话 N] [待办 M]
+        seg_w = 132
+        seg_h = 26
+        seg_x = tx - 10 - seg_w
+        seg_y = y + 15
+        rounded_rect(cr, seg_x, seg_y, seg_w, seg_h, 9)
+        cr.set_source_rgba(*th["seg_bg"])
+        cr.fill()
+        rounded_rect(cr, seg_x + 0.5, seg_y + 0.5, seg_w - 1, seg_h - 1, 9)
+        cr.set_source_rgba(*th["border"])
+        cr.set_line_width(0.8)
+        cr.stroke()
+
+        half_w = (seg_w - 4) / 2.0
+        self.tab_sessions_rect = (seg_x + 2, seg_y + 2, half_w, seg_h - 4)
+        self.tab_todos_rect = (seg_x + 2 + half_w, seg_y + 2, half_w, seg_h - 4)
+
+        active_rect = self.tab_sessions_rect if self.active_tab == "sessions" else self.tab_todos_rect
+        rounded_rect(cr, *active_rect, 7)
+        cr.set_source_rgba(*th["seg_active"])
+        cr.fill()
+
+        self._draw_text(
+            cr,
+            f"会话 {running_cnt}",
+            self.tab_sessions_rect[0],
+            seg_y + 5.5,
+            "Noto Sans CJK SC Bold 8" if self.active_tab == "sessions" else "Noto Sans CJK SC 8",
+            th["text_primary"] if self.active_tab == "sessions" else th["text_secondary"],
+            max_w=half_w,
+            align="center",
+        )
+        self._draw_text(
+            cr,
+            f"待办 {todo_rem}",
+            self.tab_todos_rect[0],
+            seg_y + 5.5,
+            "Noto Sans CJK SC Bold 8" if self.active_tab == "todos" else "Noto Sans CJK SC 8",
+            th["text_primary"] if self.active_tab == "todos" else th["text_secondary"],
+            max_w=half_w,
+            align="center",
+        )
+
+        # Pulsing coral dot on 待办 tab if nagging or 10:40 plan needed
+        if self.active_tab != "todos" and (self._has_nagging_todo() or self.plan_needed):
+            r_dot = 3.0 + 0.6 * math.sin(self.phase * 1.5)
+            cr.arc(seg_x + seg_w - 6, seg_y + 5, r_dot, 0, 2 * math.pi)
+            cr.set_source_rgba(0.851, 0.467, 0.341, 0.98)
+            cr.fill()
+
+        cy = y + HEADER_H + 2
+        card_x = x + 14
+        card_w = pw - 28
+
+        # Optional Pomodoro Bar
+        if self._pomo_active():
+            rem = max(0, int(self.pomo_end_ts - time.time()))
+            rounded_rect(cr, card_x, cy, card_w, POMO_H, 10)
+            cr.set_source_rgba(1.0, 0.945, 0.922, 1.0)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, card_w - 1, POMO_H - 1, 10)
+            cr.set_source_rgba(0.961, 0.784, 0.710, 1.0)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+            self._draw_text(
+                cr,
+                f"🍅 专注中 · {self.pomo_task_title}",
+                card_x + 10,
+                cy + 8.5,
+                "Noto Sans CJK SC Medium 8.5",
+                (0.761, 0.349, 0.216, 0.98),
+                max_w=card_w - 102,
+            )
+            self._draw_text(
+                cr,
+                f"{rem // 60:02d}:{rem % 60:02d}",
+                card_x + card_w - 88,
+                cy + 9,
+                "Noto Mono Bold 9",
+                (0.761, 0.349, 0.216, 1.0),
+                max_w=46,
+                align="right",
+            )
+            sx = card_x + card_w - 34
+            sy = cy + 7
+            self.pomo_stop_rect = (sx, sy, 26, 20)
+            rounded_rect(cr, sx, sy, 26, 20, 6)
+            cr.set_source_rgba(0.851, 0.467, 0.341, 0.24 if self.hover_target == "pomo_stop" else 0.14)
+            cr.fill()
+            self._draw_text(cr, "停", sx, sy + 2.5, "Noto Sans CJK SC Bold 8", (0.761, 0.349, 0.216, 1.0), max_w=26, align="center")
+            cy += POMO_H + 6
+        else:
+            self.pomo_stop_rect = (0, 0, 0, 0)
+
+        if self.active_tab == "sessions":
+            self._draw_sessions_body(cr, card_x, cy, card_w)
+        else:
+            self._draw_todos_body(cr, card_x, cy, card_w)
+
+        # Footer
+        fy = y + ph - FOOTER_H
+        cr.rectangle(x + 14, fy + 2, pw - 28, 1)
+        cr.set_source_rgba(0.918, 0.890, 0.843, 0.95)
+        cr.fill()
+
+        now_ts = time.time()
+        if self.toast_text and now_ts < self.toast_until:
+            self._draw_text(
+                cr,
+                self.toast_text,
+                x + 16,
+                fy + 12,
+                "Noto Sans CJK SC Medium 8",
+                (0.016, 0.471, 0.341, 0.96),
+                max_w=pw - 110,
+            )
+            self.footer_left_rect = (0, 0, 0, 0)
+        elif self.active_tab == "todos":
+            bx, by, bw, bh = x + 14, fy + 9, 86, 23
+            self.footer_left_rect = (bx, by, bw, bh)
+            rounded_rect(cr, bx, by, bw, bh, 8)
+            cr.set_source_rgba(
+                0.761, 0.349, 0.216, 1.0 if self.hover_target == "footer_left" else 0.92
+            )
+            cr.fill()
+            self._draw_text(
+                cr,
+                "+ 添加任务",
+                bx,
+                by + 4,
+                "Noto Sans CJK SC Bold 8",
+                (1.0, 1.0, 1.0, 0.98),
+                max_w=bw,
+                align="center",
+            )
+        else:
+            self.footer_left_rect = (0, 0, 0, 0)
+            self._draw_text(
+                cr,
+                "点卡片切窗 · 双击顶栏折叠",
+                x + 16,
+                fy + 13,
+                "Noto Sans CJK SC 8",
+                (0.541, 0.506, 0.459, 0.85),
+            )
+
+        # Footer middle button (Desk local search & summary page)
+        if self.desk.available and self.active_tab == "todos" and not (self.toast_text and now_ts < self.toast_until):
+            mb_w = 62
+            mb_x = x + pw - 14 - 74 - 6 - mb_w
+            mb_y = fy + 9
+            self.footer_mid_rect = (mb_x, mb_y, mb_w, 23)
+            if self.hover_target == "footer_mid":
+                rounded_rect(cr, mb_x, mb_y, mb_w, 23, 8)
+                cr.set_source_rgba(0.910, 0.955, 0.996, 1.0)
+                cr.fill()
+            self._draw_text(
+                cr, "📊 台账", mb_x, mb_y + 4,
+                "Noto Sans CJK SC Medium 8", (0.080, 0.460, 0.880, 1.0),
+                max_w=mb_w, align="center",
+            )
+        else:
+            self.footer_mid_rect = (0, 0, 0, 0)
+
+        # Footer right button
+        rb_w = 74
+        rb_h = 23
+        rb_x = x + pw - 14 - rb_w
+        rb_y = fy + 9
+        self.footer_right_rect = (rb_x, rb_y, rb_w, rb_h)
+        if self.hover_target == "footer_right":
+            rounded_rect(cr, rb_x, rb_y, rb_w, rb_h, 8)
+            cr.set_source_rgba(1.0, 0.945, 0.922, 1.0)
+            cr.fill()
+        right_lbl = "清理已完成" if self.active_tab == "sessions" else "打开日报"
+        self._draw_text(
+            cr,
+            right_lbl,
+            rb_x,
+            rb_y + 4,
+            "Noto Sans CJK SC Medium 8",
+            (0.761, 0.349, 0.216, 1.0),
+            max_w=rb_w,
+            align="center",
+        )
+
+        return False
+
+    def _draw_scrollbar(self, cr, track_x, list_top, view_h, content_h, scroll_y):
+        if content_h <= view_h + 1:
+            return
+        th = self._theme()
+        thumb_h = max(28.0, view_h * (view_h / content_h))
+        ratio = scroll_y / max(1.0, content_h - view_h)
+        thumb_y = list_top + ratio * (view_h - thumb_h)
+        rounded_rect(cr, track_x, list_top, 4.0, view_h, 2.0)
+        cr.set_source_rgba(*th.get("scrollbar_track", (0.82, 0.78, 0.72, 0.30)))
+        cr.fill()
+        rounded_rect(cr, track_x, thumb_y, 4.0, thumb_h, 2.0)
+        cr.set_source_rgba(*th.get("scrollbar_thumb", (0.851, 0.467, 0.341, 0.58)))
+        cr.fill()
+
+    def _draw_sessions_body(self, cr, card_x, cy, card_w):
+        now = time.time()
+        if not self.sessions:
+            rounded_rect(cr, card_x, cy, card_w, ROW_H, 12)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.72)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, card_w - 1, ROW_H - 1, 12)
+            cr.set_source_rgba(0.906, 0.875, 0.827, 0.85)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            self._draw_text(
+                cr,
+                "暂时没有活跃会话 · Clawd 正在休息",
+                card_x,
+                cy + 18,
+                "Noto Sans CJK SC 9",
+                (0.541, 0.506, 0.459, 0.85),
+                max_w=card_w,
+                align="center",
+            )
+            return
+
+        content_h, view_h = self._calc_content_and_view_h("sessions")
+        list_top = cy
+        list_bottom = list_top + view_h
+        scroll_y = self.scroll_y.get("sessions", 0.0)
+        draw_w = card_w - 7 if content_h > view_h + 1 else card_w
+
+        cr.save()
+        cr.rectangle(card_x - 2, list_top - 1, card_w + 6, view_h + 2)
+        cr.clip()
+
+        cur_y = list_top - scroll_y
+        for idx, it in enumerate(self.sessions):
+            ch = self._session_card_height(it)
+            cy = cur_y
+            cur_y += ch + ROW_GAP
+            if cy + ch < list_top or cy > list_bottom:
+                continue
+
+            st = it.get("status", "IDLE")
+            since = it.get("statusSince") or it.get("updatedAt") or now
+            cinfo = core.client_info(it)
+            proj = core.project_short_name(it)
+            ttl, prev = core.session_title_and_preview(it)
+            hit_top = max(cy, list_top)
+            hit_bot = min(cy + ch, list_bottom)
+            hit_idx = len(self.session_card_rects)
+            self.session_card_rects.append(((card_x, hit_top, draw_w, max(0, hit_bot - hit_top)), it))
+            is_hover = self.hover_target == "session_card" and self.hover_idx == hit_idx
+            is_flashing = (it.get("id") == self.flash_card_id) and (now < self.flash_until)
+
+            th_s = self._theme()
+            if th_s["dark"]:
+                card_bg = th_s["surface_hover"] if is_hover else (th_s["surface"] if st in ACTIVE else th_s["surface_done"])
+                if st == "WAITING_FOR_INPUT":
+                    card_bd = th_s["amber"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "待回复"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "RUNNING":
+                    card_bd = th_s["accent"] if is_hover else th_s["border"]
+                    accent = th_s["accent"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "运行中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["accent"]
+                elif st == "BG_WAIT":
+                    card_bd = th_s["amber"] if is_hover else th_s["border"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "后台中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "ERROR":
+                    card_bd = th_s["red"]
+                    accent = th_s["red"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["red_soft"], th_s["red"], "出错了"
+                    time_txt, time_col = fmt_ago(now - since), th_s["red"]
+                else:
+                    is_unread = bool(it.get("unread"))
+                    card_bd = th_s["accent"] if (is_unread or is_hover) else th_s["border"]
+                    accent = th_s["green"][:3]
+                    if is_unread:
+                        pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "✦ 未读"
+                    else:
+                        pill_bg, pill_fg, pill_txt = None, th_s["green"], "回复完成"
+                    time_txt, time_col = fmt_ago(now - since), th_s["accent"] if is_unread else th_s["text_muted"]
+                title_col = th_s["text_primary"]
+            elif st == "WAITING_FOR_INPUT":
+                card_bg = (1.0, 0.985, 0.945, 0.99)
+                card_bd = (0.910, 0.520, 0.080, 0.85) if is_hover else (0.945, 0.720, 0.340, 1.0)
+                accent = (0.910, 0.520, 0.080)
+                pill_bg, pill_fg, pill_txt = (0.996, 0.940, 0.780, 1.0), (0.660, 0.310, 0.040, 1.0), "待回复"
+                time_txt, time_col = fmt_elapsed_live(now - since), (0.851, 0.467, 0.024, 1.0)
+                title_col = (0.122, 0.118, 0.114, 0.98)
+            elif st == "RUNNING":
+                card_bg = (1.0, 1.0, 1.0, 0.99)
+                card_bd = (0.851, 0.467, 0.341, 0.72) if is_hover else (0.925, 0.843, 0.800, 1.0)
+                accent = (0.851, 0.467, 0.341)
+                pill_bg, pill_fg, pill_txt = (1.0, 0.945, 0.922, 1.0), (0.761, 0.349, 0.216, 1.0), "运行中"
+                time_txt, time_col = fmt_elapsed_live(now - since), (0.851, 0.467, 0.341, 1.0)
+                title_col = (0.122, 0.118, 0.114, 0.98)
+            elif st == "BG_WAIT":
+                card_bg = (1.0, 1.0, 1.0, 0.95)
+                card_bd = (0.961, 0.620, 0.043, 0.65) if is_hover else (0.953, 0.890, 0.722, 1.0)
+                accent = (0.961, 0.620, 0.043)
+                pill_bg, pill_fg, pill_txt = (0.996, 0.953, 0.780, 1.0), (0.573, 0.251, 0.055, 1.0), "后台中"
+                time_txt, time_col = fmt_elapsed_live(now - since), (0.851, 0.467, 0.024, 1.0)
+                title_col = (0.176, 0.169, 0.161, 0.96)
+            elif st == "ERROR":
+                card_bg = (1.0, 0.965, 0.965, 0.98)
+                card_bd = (0.863, 0.149, 0.149, 0.65) if is_hover else (0.996, 0.792, 0.792, 1.0)
+                accent = (0.863, 0.149, 0.149)
+                pill_bg, pill_fg, pill_txt = (0.996, 0.886, 0.886, 1.0), (0.725, 0.110, 0.110, 1.0), "出错了"
+                time_txt, time_col = fmt_ago(now - since), (0.863, 0.149, 0.149, 0.95)
+                title_col = (0.27, 0.11, 0.11, 0.96)
+            else:
+                is_unread = bool(it.get("unread"))
+                card_bg = (1.0, 0.985, 0.975, 0.98) if is_unread else ((0.985, 0.978, 0.962, 0.98) if is_hover else (0.957, 0.945, 0.918, 0.86))
+                card_bd = (0.851, 0.467, 0.341, 0.65) if (is_unread or is_hover) else (0.906, 0.886, 0.843, 1.0)
+                accent = (0.020, 0.588, 0.412)
+                if is_unread:
+                    pill_bg, pill_fg, pill_txt = (1.0, 0.945, 0.922, 1.0), (0.761, 0.349, 0.216, 1.0), "✦ 未读"
+                else:
+                    pill_bg, pill_fg, pill_txt = None, (0.016, 0.471, 0.341, 0.92), "回复完成"
+                time_txt, time_col = fmt_ago(now - since), (0.761, 0.349, 0.216, 0.95) if is_unread else (0.612, 0.580, 0.533, 0.92)
+                title_col = (0.122, 0.118, 0.114, 0.97) if is_unread else (0.294, 0.278, 0.259, 0.94)
+
+            if st in ACTIVE or is_hover:
+                rounded_rect(cr, card_x, cy + 1.5, draw_w, ch, 12)
+                cr.set_source_rgba(0.55, 0.35, 0.22, 0.07 if is_hover else 0.05)
+                cr.fill()
+
+            rounded_rect(cr, card_x, cy, draw_w, ch, 12)
+            cr.set_source_rgba(*card_bg)
+            cr.fill()
+            if is_flashing:
+                rounded_rect(cr, card_x, cy, draw_w, ch, 12)
+                cr.set_source_rgba(0.851, 0.467, 0.341, 0.16)
+                cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, ch - 1, 12)
+            cr.set_source_rgba(*card_bd)
+            cr.set_line_width(1.2 if is_hover else 1.0)
+            cr.stroke()
+
+            icon_cx, icon_cy = card_x + 20, cy + ch / 2.0
+            th_s = self._theme()
+            if th_s["dark"]:
+                card_bg = th_s["surface_hover"] if is_hover else (th_s["surface"] if st in ACTIVE else th_s["surface_done"])
+                if st == "WAITING_FOR_INPUT":
+                    card_bd = th_s["amber"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "待回复"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "RUNNING":
+                    card_bd = th_s["accent"] if is_hover else th_s["border"]
+                    accent = th_s["accent"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "运行中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["accent"]
+                elif st == "BG_WAIT":
+                    card_bd = th_s["amber"] if is_hover else th_s["border"]
+                    accent = th_s["amber"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["amber_soft"], th_s["amber"], "后台中"
+                    time_txt, time_col = fmt_elapsed_live(now - since), th_s["amber"]
+                elif st == "ERROR":
+                    card_bd = th_s["red"]
+                    accent = th_s["red"][:3]
+                    pill_bg, pill_fg, pill_txt = th_s["red_soft"], th_s["red"], "出错了"
+                    time_txt, time_col = fmt_ago(now - since), th_s["red"]
+                else:
+                    is_unread = bool(it.get("unread"))
+                    card_bd = th_s["accent"] if (is_unread or is_hover) else th_s["border"]
+                    accent = th_s["green"][:3]
+                    if is_unread:
+                        pill_bg, pill_fg, pill_txt = th_s["accent_soft"], th_s["accent"], "✦ 未读"
+                    else:
+                        pill_bg, pill_fg, pill_txt = None, th_s["green"], "回复完成"
+                    time_txt, time_col = fmt_ago(now - since), th_s["accent"] if is_unread else th_s["text_muted"]
+                title_col = th_s["text_primary"]
+            elif st == "WAITING_FOR_INPUT":
+                cr.new_sub_path()
+                cr.arc(icon_cx, icon_cy, 7.8, 0, 2 * math.pi)
+                cr.set_source_rgba(0.910, 0.520, 0.080, 0.18)
+                cr.fill()
+                self._draw_text(cr, "?", icon_cx - 4.0, icon_cy - 6.8, "Noto Sans CJK SC Bold 9.5", (0.760, 0.380, 0.040, 1.0))
+            elif st in ("RUNNING", "BG_WAIT"):
+                self._draw_spinner(cr, icon_cx, icon_cy, accent)
+            elif st == "ERROR":
+                cr.arc(icon_cx, icon_cy, 7.5, 0, 2 * math.pi)
+                cr.set_source_rgba(0.863, 0.149, 0.149, 0.15)
+                cr.fill()
+                cr.move_to(icon_cx - 2.8, icon_cy - 2.8)
+                cr.line_to(icon_cx + 2.8, icon_cy + 2.8)
+                cr.move_to(icon_cx + 2.8, icon_cy - 2.8)
+                cr.line_to(icon_cx - 2.8, icon_cy + 2.8)
+                cr.set_source_rgba(0.725, 0.110, 0.110, 0.96)
+                cr.set_line_width(1.7)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.stroke()
+            else:
+                cr.arc(icon_cx, icon_cy, 7.5, 0, 2 * math.pi)
+                cr.set_source_rgba(0.063, 0.725, 0.506, 0.16)
+                cr.fill()
+                cr.move_to(icon_cx - 3.2, icon_cy + 0.2)
+                cr.line_to(icon_cx - 0.8, icon_cy + 2.6)
+                cr.line_to(icon_cx + 3.5, icon_cy - 2.4)
+                cr.set_source_rgba(0.016, 0.471, 0.341, 0.96)
+                cr.set_line_width(1.7)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                cr.stroke()
+
+            # Row 1: Client badge + fixed-color project pill + status pill & timer
+            th = self._theme()
+            is_dark = th["dark"]
+            is_warm = self.theme_name == "warm"
+            meta_x = card_x + 36
+            client_font = "Noto Sans CJK SC Bold 7.8"
+            if is_warm and "client_text" in th:
+                client_col = th["client_text"]
+            else:
+                c_r, c_g, c_b = cinfo["rgb_dark"] if is_dark else cinfo["rgb_light"]
+                client_col = (c_r, c_g, c_b, 0.96)
+            self._draw_text(cr, cinfo["label"], meta_x, cy + 8, client_font, client_col)
+            meta_x += self._measure_text_w(cr, cinfo["label"], client_font) + 6
+
+            if proj:
+                pr, pg, pb = core.project_color_rgb(proj, dark=is_dark, warm=is_warm)
+                proj_font = "Noto Sans CJK SC Bold 7.4"
+                max_pw = max(40.0, (card_x + draw_w - 118) - meta_x)
+                pw_txt = min(max_pw - 10, self._measure_text_w(cr, proj, proj_font))
+                rounded_rect(cr, meta_x, cy + 6.5, pw_txt + 10, 15.5, 7.5)
+                cr.set_source_rgba(pr, pg, pb, 0.18 if is_dark else (0.10 if is_warm else 0.12))
+                cr.fill()
+                rounded_rect(cr, meta_x + 0.5, cy + 7.0, pw_txt + 9, 14.5, 7.0)
+                cr.set_source_rgba(pr, pg, pb, 0.38 if is_dark else (0.18 if is_warm else 0.30))
+                cr.set_line_width(0.75)
+                cr.stroke()
+                self._draw_text(cr, proj, meta_x + 5, cy + 7.8, proj_font, (pr, pg, pb, 1.0), max_w=pw_txt + 2)
+                meta_x += pw_txt + 16
+
+            if pill_bg is not None:
+                pw_tag = 42
+                rounded_rect(cr, card_x + draw_w - 104, cy + 6.5, pw_tag, 15.5, 5)
+                cr.set_source_rgba(*pill_bg)
+                cr.fill()
+                self._draw_text(cr, pill_txt, card_x + draw_w - 104, cy + 7.8, "Noto Sans CJK SC Medium 7.2", pill_fg, max_w=pw_tag, align="center")
+            else:
+                self._draw_text(cr, pill_txt, card_x + draw_w - 112, cy + 8, "Noto Sans CJK SC 7.4", pill_fg, max_w=50, align="right")
+
+            right_txt = "跳转 ↗" if is_hover else time_txt
+            right_col = (0.761, 0.349, 0.216, 1.0) if is_hover else time_col
+            self._draw_text(
+                cr, right_txt, card_x + draw_w - 58, cy + 8,
+                "Noto Sans CJK SC Medium 7.8" if is_hover else "Noto Mono Bold 7.8",
+                right_col, max_w=48, align="right",
+            )
+
+            # Row 2 (+ optional Row 3): Bold title + secondary latest request preview
+            self._draw_text(cr, ttl, card_x + 36, cy + 27, "Noto Sans CJK SC Bold 9.3", title_col, max_w=draw_w - 48)
+            if prev:
+                self._draw_text(cr, prev, card_x + 36, cy + 49, "Noto Sans CJK SC 8.0", th["text_secondary"], max_w=draw_w - 48)
+
+        cr.restore()
+        self._draw_scrollbar(cr, card_x + card_w - 2, list_top, view_h, content_h, scroll_y)
+
+    def _draw_todos_body(self, cr, card_x, cy, card_w):
+        total = len(self.todos)
+        done = sum(1 for t in self.todos if t["status"] == "done")
+        pct = (done / total) if total else 0.0
+
+        # Progress row
+        self._draw_text(cr, "今日完成进度", card_x + 2, cy + 1, "Noto Sans CJK SC 8", (0.486, 0.451, 0.408, 0.92))
+        self._draw_text(
+            cr, f"{done} / {total} ({int(pct * 100)}%)", card_x + card_w - 92, cy + 1,
+            "Noto Mono Bold 8", (0.761, 0.349, 0.216, 0.95), max_w=90, align="right",
+        )
+        bar_y = cy + 19
+        rounded_rect(cr, card_x, bar_y, card_w, 5.5, 2.75)
+        cr.set_source_rgba(0.922, 0.894, 0.847, 1.0)
+        cr.fill()
+        if pct > 0:
+            fill_w = max(8, card_w * pct)
+            rounded_rect(cr, card_x, bar_y, fill_w, 5.5, 2.75)
+            bar_g = cairo.LinearGradient(card_x, bar_y, card_x + fill_w, bar_y)
+            bar_g.add_color_stop_rgb(0.0, 0.851, 0.467, 0.341)
+            bar_g.add_color_stop_rgb(1.0, 0.961, 0.620, 0.043)
+            cr.set_source(bar_g)
+            cr.fill()
+        cy += PROGRESS_H
+
+        # Optional Desk 4-way filter segmented bar (未完成 | 今天 | 跟进中 | 已完成)
+        if self.desk.available:
+            rounded_rect(cr, card_x, cy, card_w, 25, 8)
+            cr.set_source_rgba(0.937, 0.918, 0.878, 0.96)
+            cr.fill()
+            seg_w = (card_w - 4) / 4.0
+            for idx, (fkey, flabel) in enumerate(core.DESK_FILTERS):
+                rx = card_x + 2 + idx * seg_w
+                rect = (rx, cy + 2, seg_w, 21)
+                self.desk_filter_rects.append((rect, fkey))
+                active = self.desk_filter == fkey
+                if active:
+                    rounded_rect(cr, *rect, 6.5)
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                    cr.fill()
+                cnt = len(core.filter_todos_by_desk(self.todos, self.desk.meta_by_id, fkey, self.desk.data.get("date", "")))
+                lbl = f"{flabel} {cnt}" if cnt > 0 else flabel
+                self._draw_text(
+                    cr, lbl, rx, cy + 5.0,
+                    "Noto Sans CJK SC Bold 7.6" if active else "Noto Sans CJK SC 7.6",
+                    (0.122, 0.118, 0.114, 0.98) if active else (0.486, 0.451, 0.408, 0.92),
+                    max_w=seg_w, align="center",
+                )
+            cy += DESK_FILTER_H
+
+        # 10:40 daily planning nudge banner
+        if self.plan_needed:
+            pulse = 0.45 + 0.35 * math.sin(self.phase * 1.4)
+            rounded_rect(cr, card_x, cy, card_w, PLAN_BANNER_H, 10)
+            cr.set_source_rgba(0.996, 0.953, 0.780, 0.95)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, card_w - 1, PLAN_BANNER_H - 1, 10)
+            cr.set_source_rgba(0.851, 0.467, 0.341, pulse)
+            cr.set_line_width(1.3)
+            cr.stroke()
+            self._draw_text(
+                cr, "☀️ 10:40 啦，点左下角「+ 添加任务」制定今日计划吧",
+                card_x + 10, cy + 9, "Noto Sans CJK SC Medium 8", (0.631, 0.320, 0.040, 0.98), max_w=card_w - 20,
+            )
+            cy += PLAN_BANNER_H + 6
+
+        cands = self.desk.data.get("items", []) if self.desk.available else []
+        vis_todos = self._visible_todos()
+        if not cands and not vis_todos:
+            rounded_rect(cr, card_x, cy, card_w, ROW_H, 12)
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.75)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, card_w - 1, ROW_H - 1, 12)
+            cr.set_source_rgba(0.906, 0.875, 0.827, 0.90)
+            cr.set_line_width(1.0)
+            cr.stroke()
+            empty_txt = "当前筛选下暂无待办" if (self.desk.available and self.todos) else "今日暂无待办 · 点「+ 添加任务」或终端敲 todo add"
+            self._draw_text(
+                cr, empty_txt,
+                card_x, cy + 18, "Noto Sans CJK SC 8.5", (0.541, 0.506, 0.459, 0.88), max_w=card_w, align="center",
+            )
+            return
+
+        now_dt = datetime.now()
+        today_s = db.today_str()
+        content_h, view_h = self._calc_content_and_view_h("todos")
+        list_top = cy
+        list_bottom = list_top + view_h
+        scroll_y = self.scroll_y.get("todos", 0.0)
+        draw_w = card_w - 7 if content_h > view_h + 1 else card_w
+
+        cr.save()
+        cr.rectangle(card_x - 2, list_top - 1, card_w + 6, view_h + 2)
+        cr.clip()
+
+        cur_y = list_top - scroll_y
+        # Render pending Desk inbox candidates (blue cards)
+        for item in cands:
+            cy = cur_y
+            cur_y += CAND_H + ROW_GAP
+            if cy + CAND_H < list_top or cy > list_bottom:
+                continue
+            ht, hb = max(cy, list_top), min(cy + CAND_H, list_bottom)
+            cr_rect = (card_x, ht, draw_w, max(0, hb - ht))
+            acc_r = (card_x + draw_w - 102, cy + CAND_H - 26, 46, 20)
+            ign_r = (card_x + draw_w - 50, cy + CAND_H - 26, 42, 20)
+            self.cand_rects.append((cr_rect, acc_r, ign_r, item))
+
+            rounded_rect(cr, card_x, cy, draw_w, CAND_H, 12)
+            cr.set_source_rgba(0.910, 0.955, 0.996, 0.96)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, CAND_H - 1, 12)
+            cr.set_source_rgba(0.080, 0.460, 0.880, 0.55)
+            cr.set_line_width(1.1)
+            cr.stroke()
+
+            meta_line = " · ".join(p for p in ("✉ 待确认", item.get("project"), item.get("origin"), item.get("level")) if p)
+            self._draw_text(cr, meta_line, card_x + 12, cy + 7, "Noto Sans CJK SC Bold 7.6", (0.080, 0.460, 0.880, 1.0), max_w=draw_w - 24)
+            self._draw_text(cr, item.get("title") or "", card_x + 12, cy + 24, "Noto Sans CJK SC Bold 9.0", (0.122, 0.118, 0.114, 0.98), max_w=draw_w - 24)
+            if item.get("note"):
+                self._draw_text(cr, item["note"], card_x + 12, cy + 44, "Noto Sans CJK SC 7.6", (0.415, 0.455, 0.520, 0.92), max_w=draw_w - 122)
+
+            rounded_rect(cr, *acc_r, 7)
+            cr.set_source_rgba(0.080, 0.460, 0.880, 0.95)
+            cr.fill()
+            self._draw_text(cr, "加入", acc_r[0], acc_r[1] + 2.5, "Noto Sans CJK SC Bold 7.5", (1.0, 1.0, 1.0, 0.98), max_w=46, align="center")
+            rounded_rect(cr, *ign_r, 7)
+            cr.set_source_rgba(0.880, 0.895, 0.915, 0.90)
+            cr.fill()
+            self._draw_text(cr, "忽略", ign_r[0], ign_r[1] + 2.5, "Noto Sans CJK SC 7.5", (0.42, 0.46, 0.52, 0.95), max_w=42, align="center")
+
+        for idx, t in enumerate(vis_todos):
+            title_h = self._measure_todo_title_height(t.get("title") or "")
+            card_h = max(ROW_H, 8 + title_h + 26)
+            cy = cur_y
+            cur_y += card_h + ROW_GAP
+            if cy + card_h < list_top or cy > list_bottom:
+                continue
+
+            is_done = t["status"] == "done"
+            ds = db.due_state(t, now_dt)
+            is_nag = ds in ("soon", "overdue")
+            is_rollover = (not is_done) and (not t.get("is_daily")) and ((t.get("created_at") or "")[:10] < today_s)
+
+            hit_top = max(cy, list_top)
+            hit_bot = min(cy + card_h, list_bottom)
+            hit_idx = len(self.todo_row_rects)
+            card_r = (card_x, hit_top, draw_w, max(0, hit_bot - hit_top))
+            check_r = (card_x + 8, max(cy + 10, list_top), 26, max(0, min(cy + card_h - 10, list_bottom) - max(cy + 10, list_top)))
+            pomo_r = (card_x + draw_w - 30, cy + 8, 22, 24)
+            self.todo_row_rects.append((card_r, check_r, pomo_r, t))
+            is_hover = self.hover_target in ("todo_card", "todo_pomo") and self.hover_idx == hit_idx
+
+            th_t = self._theme()
+            if th_t["dark"]:
+                bg = th_t["surface_done"] if is_done else (th_t["surface_hover"] if is_hover else th_t["surface"])
+                bd = th_t["accent"] if (is_nag or is_hover) else th_t["border"]
+                bd_w = 1.6 if is_nag else (1.2 if is_hover else 1.0)
+            elif is_done:
+                bg = (0.957, 0.945, 0.918, 0.85)
+                bd = (0.906, 0.886, 0.843, 1.0)
+                bd_w = 1.0
+            elif is_nag:
+                pulse = 0.55 + 0.42 * math.sin(self.phase * 1.6)
+                bg = (1.0, 0.985, 0.978, 0.99)
+                bd = (0.851, 0.467, 0.341, pulse)
+                bd_w = 1.7
+            else:
+                bg = (1.0, 1.0, 1.0, 0.98)
+                bd = (0.851, 0.467, 0.341, 0.55) if is_hover else (0.925, 0.894, 0.847, 1.0)
+                bd_w = 1.2 if is_hover else 1.0
+
+            rounded_rect(cr, card_x, cy, draw_w, card_h, 12)
+            cr.set_source_rgba(*bg)
+            cr.fill()
+            rounded_rect(cr, card_x + 0.5, cy + 0.5, draw_w - 1, card_h - 1, 12)
+            cr.set_source_rgba(*bd)
+            cr.set_line_width(bd_w)
+            cr.stroke()
+
+            cx, ccy = card_x + 20, cy + 19
+            if is_done:
+                cr.new_path()
+                cr.arc(cx, ccy, 8.0, 0, 2 * math.pi)
+                cr.set_source_rgba(0.063, 0.725, 0.506, 0.92)
+                cr.fill()
+                cr.move_to(cx - 3.2, ccy + 0.2)
+                cr.line_to(cx - 0.8, ccy + 2.6)
+                cr.line_to(cx + 3.5, ccy - 2.4)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+                cr.set_line_width(1.7)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_line_join(cairo.LINE_JOIN_ROUND)
+                cr.stroke()
+            else:
+                cr.arc(cx, ccy, 7.6, 0, 2 * math.pi)
+                cr.set_source_rgba(0.851, 0.467, 0.341, 0.90) if (is_nag or is_hover) else cr.set_source_rgba(0.82, 0.78, 0.72, 1.0)
+                cr.set_line_width(1.6)
+                cr.stroke()
+
+            title_col = th_t["text_muted"] if is_done else th_t["text_primary"]
+            self._draw_text(
+                cr, t["title"], card_x + 36, cy + 8,
+                "Noto Sans CJK SC Medium 9.2", title_col, max_w=draw_w - 104, strikethrough=is_done, max_lines=3,
+            )
+
+            if is_hover and not is_done:
+                rounded_rect(cr, *pomo_r, 6)
+                cr.set_source_rgba(1.0, 0.945, 0.922, 1.0)
+                cr.fill()
+                self._draw_text(cr, "🍅", pomo_r[0], pomo_r[1] + 3, "Noto Color Emoji 9", (0.85, 0.4, 0.3, 1.0), max_w=22, align="center")
+            elif t.get("due_time"):
+                due_txt = f"⏰ {t['due_time']}" if is_nag else t["due_time"]
+                due_col = (0.761, 0.349, 0.216, 1.0) if is_nag else (0.541, 0.506, 0.459, 0.90)
+                self._draw_text(cr, due_txt, card_x + draw_w - 64, cy + 9, "Noto Mono Bold 8", due_col, max_w=54, align="right")
+
+            meta_y = cy + max(30, 10 + title_h + 4)
+            prio = t.get("priority", "P1")
+            if prio == "P0":
+                pbg, pfg = (0.996, 0.886, 0.886, 1.0), (0.725, 0.110, 0.110, 1.0)
+            elif prio == "P1":
+                pbg, pfg = (0.996, 0.953, 0.780, 1.0), (0.631, 0.384, 0.027, 1.0)
+            else:
+                pbg, pfg = (0.953, 0.937, 0.902, 1.0), (0.486, 0.451, 0.408, 1.0)
+            rounded_rect(cr, card_x + 36, meta_y, 24, 16, 4.5)
+            cr.set_source_rgba(*pbg)
+            cr.fill()
+            self._draw_text(cr, prio, card_x + 36, meta_y + 1.5, "Noto Mono Bold 7", pfg, max_w=24, align="center")
+
+            sub_parts = []
+            if t.get("is_daily"):
+                sub_parts.append("🔁每日")
+            if is_rollover:
+                sub_parts.append("↪顺延")
+            if is_nag:
+                sub_parts.append("已到点，冲刺一下！" if ds == "overdue" else "快到截止时间啦")
+            if t.get("pomo_count"):
+                sub_parts.append(f"🍅×{t['pomo_count']}")
+            if self.desk.available:
+                dmeta = self.desk.meta_by_id.get(t["id"]) or {}
+                if dmeta.get("following"):
+                    sub_parts.append("⭐跟进中")
+                if dmeta.get("project"):
+                    sub_parts.append(f"#{dmeta['project']}")
+                if dmeta.get("origin"):
+                    sub_parts.append(dmeta["origin"])
+                if dmeta.get("url"):
+                    sub_parts.append("🔗原文")
+            if sub_parts:
+                self._draw_text(
+                    cr, " · ".join(sub_parts), card_x + 66, meta_y + 1,
+                    "Noto Sans CJK SC Medium 7.6" if is_nag else "Noto Sans CJK SC 7.6",
+                    (0.761, 0.349, 0.216, 0.96) if is_nag else (0.541, 0.506, 0.459, 0.85),
+                    max_w=draw_w - 82,
+                )
+
+        cr.restore()
+        self._draw_scrollbar(cr, card_x + card_w - 2, list_top, view_h, content_h, scroll_y)
+
+
+def main():
+    win = ClawdStudioWindow()
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

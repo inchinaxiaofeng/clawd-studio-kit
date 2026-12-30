@@ -289,6 +289,7 @@ def _agy_finishes(ids):
         yield cid, "CANCELED" if info["killed"] else "DONE", end, None
 
 
+TERMINAL = ("DONE", "ERROR", "CANCELED")
 RECENT_FINISH = 120
 
 

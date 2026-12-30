@@ -2,6 +2,12 @@
 
 Clawd Studio Kit 通过本机面板跟踪 Antigravity 和 Codex，Windows 还可接入 Claude Code。面板和待办使用 Python 标准库、本机缓存及 SQLite。生成 AI 日报会把当天的 Antigravity、Codex 会话片段和待办交给你配置的 Codex 服务，选择 AGY 润色时还会调用 Antigravity 并联网检索。
 
+## v1.1.0 会话与面板
+
+- 网页会话列表可滚动查看最近 50 条，另保留活跃会话和最近两分钟结束的会话。待回复、待批准优先，其次是未读完成、错误及已完成。卡片显示项目色标、会话标题和请求摘要。点击「复制恢复命令」只复制命令。
+- Antigravity 的 `ask_question` 和 Codex 的同步、异步提问可显示为待回复。Codex 通过本机当前回合索引和记录增量判断，不把工具参数写进会话卡片。Windows 切换 Antigravity 窗口时优先匹配会话标题。
+- 手动请求日报润色时，若 AGY 服务和命令行都不可用，会尝试复制含本地报告路径的指令，供你粘贴到 Antigravity。复制后仍需手动发送。
+
 ## 日报中心
 
 启动 `agy-hud` 后，打开 [本机日报中心](http://127.0.0.1:23338/reports/)，或在 Web 面板的待办页点「日报中心」。服务和 HUD 共用回环端口。使用自定义端口时，地址随之改变。
@@ -17,7 +23,7 @@ Clawd Studio Kit 通过本机面板跟踪 Antigravity 和 Codex，Windows 还可
    - 刚跑完的会话自动标 **`✦ 未读`**，点击卡片可切回对应项目窗口并消掉未读。
    - Clawd Float 运行时，正常完成只在灵动岛提示。未运行或无法确认运行状态时，单轮用时至少 **20 秒** 的完成任务会发系统通知。任务出错始终发系统通知，不限时长。Linux 沿用原有桌面通知规则。
    - 过滤 Codex 自动生成的下一条消息建议、`.codex/memories` 中的自动记忆整合任务，以及有父会话标记或专用工作目录的 Antigravity 子代理。它们不计入面板未读、完成通知和后续日报。普通会话不会因同名或与子代理共用目录被隐藏。
-   - 面板保留最近活动的 10 条会话，同时保留仍在运行、后台等待、待回复、待批准及最近 2 分钟结束的会话。待回复和待批准的会话排在最前，刚结束的会话其次。并发时列表可以超过 10 条。
+   - 原生面板接口保留最近活动的 10 条会话，同时保留仍在运行、后台等待、待回复、待批准及最近 2 分钟结束的会话。待回复和待批准的会话排在最前，刚结束的会话其次。并发时列表可以超过 10 条。
    - 关闭已结束的会话、迟到的工具回调和重复的结束事件不会刷新完成时间。只有项目路径的正常关闭事件不会重建已清理的卡片。
    - 面板刷新时，若结束 Hook 缺失，可从 Codex 最新回合或 Antigravity 完全空闲的本机索引补回状态。给正常 Hook 留出 5 秒，缺少证据时保持原状态。超过 2 分钟的补记不新增未读。`session-tracker.py --sync` 也会校正被旧版关闭事件覆盖的 Codex 结束时间。
 2. **Clawd Studio 暖白悬浮面板 (`agy-hud`)**
@@ -87,6 +93,12 @@ chmod +x install.sh uninstall.sh
 > 安装后也可随时修改 `~/.config/clawd-studio/config.json`。
 
 ---
+
+## Linux GTK 悬浮窗（可选）
+
+Linux 默认运行网页版。可用 `CLAWD_HUD_MODE=gtk ./install.sh` 安装 GTK 模式，或用 `agy-stop` 后执行 `agy-start --gtk` 或 `agy-start --web` 切换并记住选择。Ubuntu 可用 `sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0` 安装依赖。缺少依赖时启动器回退到网页版。
+
+GTK 支持多屏位置记忆、贴边吸附、待回复提示和可选的 Desk 收件箱。`Ctrl+T` 切换主题，`Ctrl+W` 切换尺寸。macOS 仍使用本地 Web 服务和可选的 Glass Island。
 
 ## macOS 原生悬浮窗（可选）
 

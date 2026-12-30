@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
 import clawd_reports  # noqa: E402
+import clawd_hud_core as core  # noqa: E402
 from clawd_sessions import (ACTIVE, CodexWaitMonitor, RECENT_FINISH, add_card_labels, confirmed_finishes,  # noqa: E402
                             replace_cache, session_lock)
 
@@ -180,7 +181,7 @@ def reconcile_sessions(snapshot, now):
         return current
 
 
-def load_sessions(*, suggest=False) -> list:
+def load_sessions(*, suggest=False, web=False) -> list:
     sessions = {}
     if STATE_FILE.exists():
         try:
@@ -211,8 +212,11 @@ def load_sessions(*, suggest=False) -> list:
 
     items.sort(key=lambda it: -it.get("updatedAt", 0))
     visible = [it for i, it in enumerate(items)
-               if i < 10 or it.get("status") in ACTIVE or recent(it)]
-    visible.sort(key=lambda it: -1 if recent(it) else STATUS_ORDER.get(it.get("status"), 99))
+               if i < (50 if web else 10) or it.get("status") in ACTIVE or recent(it)]
+    if web:
+        visible.sort(key=core.session_sort_key)
+    else:
+        visible.sort(key=lambda it: -1 if recent(it) else STATUS_ORDER.get(it.get("status"), 99))
     manual = {}
     add_card_labels(visible, manual)
     if TITLE_SERVICE is not None:
@@ -273,6 +277,8 @@ def run_report(cmd, action, html, before):
                              stderr=subprocess.DEVNULL, timeout=1650,
                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         updated = html.is_file() and html.stat().st_size and html.stat().st_mtime_ns != before
+        if job.returncode == 3 and action == "polish":
+            return False, "润色指令已复制。请粘贴到 Antigravity 发送，日报尚未更新。"
         if job.returncode:
             if action == "polish":
                 return False, "AGY 未能润色，请检查 Gemini 登录状态、连接及工具权限。"
@@ -517,6 +523,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .main { min-width: 0; flex: 1; }
     .row1 { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
     .title { font-size: 13px; font-weight: 600; word-break: break-word; line-height: 1.38; }
+    #view-sessions, #todo-list { max-height: min(430px, 60vh); overflow-y: auto; padding-right: 4px; }
+    #view-sessions .card, #todo-list .card { flex-shrink: 0; }
+    #view-sessions .meta { flex-wrap: wrap; }
+    .copy-resume { margin-left: auto; font-size: 11px; padding: 2px 5px; }
     #view-sessions .title, .preview { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .preview { color: #71675d; font-size: 12px; margin-top: 3px; }
     .done .title { text-decoration: line-through; color: #9c9488; }
@@ -740,11 +750,13 @@ function render() {
   } else {
     sBox.innerHTML = state.sessions.map(s => {
       const running = s.status === 'RUNNING' || s.status === 'BG_WAIT';
-      const src = s.source === 'claude' ? 'Claude Code'
-        : s.source === 'codex' || (!s.source && s.id.startsWith('codex:')) ? 'Codex' : 'Antigravity';
-      const ws = [src, s.isCLI && '命令行', (s.workspace || '').split(/[\\/]/).filter(Boolean).pop()].filter(Boolean).join(' · ');
-      const preview = s.requestPreview ?? s.task;
-      const title = s.conversationTitle || preview || s.id.slice(-8);
+      const m = state.sessionMeta[s.id];
+      const title = m.displayTitle, preview = m.displayPreview;
+      const project = m.projectName
+        ? `<span class="pill" style="color:${esc(m.projectColor)};background:${esc(m.projectColor)}18">${esc(m.projectName)}</span>` : '';
+      const copy = m.resumeCommand
+        ? `<button type="button" class="btn btn-ghost copy-resume" data-command="${esc(m.resumeCommand)}"
+            onclick="copyResume(event, this)">复制恢复命令</button>` : '';
       const since = s.statusSince || s.updatedAt || now;
       const tStr = running ? fmtDur(now - since) : (fmtDur(now - since) + '前');
       const cls = running ? 'card' : (s.unread ? 'card unread' : 'card done');
@@ -761,7 +773,7 @@ function render() {
         <div class="main">
           <div class="row1"><span class="title">${esc(title)}</span><span class="time">${tStr}</span></div>
           ${preview && preview !== title ? `<div class="preview">${esc(preview)}</div>` : ''}
-          <div class="meta">${badge}<span>${esc(ws)}</span></div>
+          <div class="meta">${badge}<span>${esc(m.clientLabel)}${s.isCLI ? ' · 命令行' : ''}</span>${project}${copy}</div>
         </div>
       </div>`;
     }).join('');
@@ -805,9 +817,19 @@ function render() {
   }
 }
 
+async function copyResume(e, button) {
+  e.stopPropagation();
+  try {
+    await navigator.clipboard.writeText(button.dataset.command);
+    button.textContent = '已复制';
+  } catch {
+    window.prompt('复制恢复命令', button.dataset.command);
+  }
+}
+
 async function refresh() {
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state?view=web');
     state = await r.json();
     render();
   } catch (e) {}
@@ -831,6 +853,17 @@ setInterval(refresh, 1000);
 </body>
 </html>
 """
+
+
+def session_meta(row):
+    # Use the same locally verified titles and sanitized previews as native clients.
+    title, preview = core.session_title_and_preview(row)
+    client = core.client_info(row)
+    project = core.project_short_name(row)
+    return dict(displayTitle=title, displayPreview=preview,
+                clientLabel=client["label"], clientKey=client["key"],
+                projectName=project, projectColor=core.project_color_hex(project),
+                resumeCommand=core.resume_command_for_session(row))
 
 
 class HUDServer(ThreadingHTTPServer):
@@ -893,7 +926,11 @@ class Handler(BaseHTTPRequestHandler):
             for t in todos:
                 t["due_state"] = db.due_state(t, now_dt)
             local = self._local_client(inbox=True)
-            state = {"sessions": load_sessions(suggest=local), "todos": todos}
+            web = urlparse(self.path).query == "view=web"
+            sessions = load_sessions(suggest=local, web=web)
+            state = {"sessions": sessions, "todos": todos}
+            if web:
+                state["sessionMeta"] = {row["id"]: session_meta(row) for row in sessions if row.get("id")}
             if local:
                 state["inbox"] = load_inbox(todos)
             self._send_json(state)
