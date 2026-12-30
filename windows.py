@@ -104,6 +104,11 @@ def hook_updates(previous, command):
     agy = read_json(AGY)
     key = "clawd-studio"
     owned_agy = (agy_hooks(previous), agy_hooks(previous, legacy=True)) if previous else ()
+    if previous:
+        # Also recognize the earlier local build with an unanchored matcher.
+        earlier = agy_hooks(previous)
+        earlier["PreToolUse"][0]["matcher"] = "ask_question"
+        owned_agy += (earlier,)
     if key in agy and agy[key] not in owned_agy:
         raise ValueError(f"请先检查自定义的 {key} Hook，保留原文件 {AGY}")
     if command:

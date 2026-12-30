@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from clawd_sessions import (ACTIVE, WAITING, child_ids, excluded_agy, hidden_ids, is_child_workspace,
+from clawd_sessions import (ACTIVE, RECENT_FINISH, WAITING, child_ids, confirmed_finishes, excluded_agy,
+                            hidden_ids, is_child_workspace,
                             internal_codex_prompt, replace_cache, request_preview, session_lock,
                             title_request, titles_enabled)
 
@@ -77,11 +78,11 @@ def forward_to_clawd(payload: dict) -> None:
     if event == "PreInvocation":
         state, ev_name = "thinking", "UserPromptSubmit"
     elif event == "PreToolUse":
-        tool_call = payload.get("toolCall")
-        tool_name = (tool_call.get("name") if isinstance(tool_call, dict) else "") or payload.get("tool_name") or ""
-        if tool_name != "ask_question":
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        if (tool_call.get("name") or payload.get("tool_name")) == "ask_question":
+            state, ev_name = "attention", "PreToolUse"
+        else:
             return
-        state, ev_name = "attention", "PreToolUse"
     elif event == "PostToolUse":
         if has_err:
             state, ev_name = "error", "PostToolUseFailure"
@@ -250,10 +251,19 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
             continue
         ann = conv.get("annotations") or {}
         run_state = state.get("runState") or ""
-        upd = parse_rfc3339(state.get("updateTime") or "") or ts
+        upd = parse_rfc3339(state.get("updateTime") or "")
         title = clean_text(ann.get("title") or state.get("summary") or "")
 
         entry = sessions.get(cid, {})
+        if entry and upd <= entry.get("updatedAt", 0):
+            continue  # A stale snapshot must not roll back a newer hook.
+        if run_state == "RUN_STATE_RUNNING" and entry.get("status") in WAITING:
+            continue  # LS has no waiting state; keep WAITING_FOR_INPUT until PostToolUse/Stop/IDLE.
+        if run_state == "RUN_STATE_IDLE" and entry.get("status") in ("DONE", "CANCELED", "ERROR"):
+            continue
+        if not upd and run_state:
+            continue
+        upd = upd or ts
         entry.setdefault("id", cid)
         entry.setdefault("createdAt", upd)
         if title and not entry.get("task"):
@@ -263,17 +273,24 @@ def sync_from_ls(sessions: dict, ts: float, skip_cid: str = "") -> None:
         entry.setdefault("workspace", "-")
 
         if run_state == "RUN_STATE_RUNNING":
-            if entry.get("status") not in ("RUNNING", *WAITING):
+            if entry.get("status") != "RUNNING":
                 entry["statusSince"] = upd
-                entry["status"] = "RUNNING"
+                entry["unread"] = False
+            entry["status"] = "RUNNING"
         elif run_state == "RUN_STATE_CANCELLING":
             entry["status"] = "CANCELED"
             entry["statusSince"] = upd
         elif run_state == "RUN_STATE_IDLE":
-            # Only overwrite if it was previously RUNNING/BG_WAIT/WAITING or never tracked
-            if entry.get("status") in (None, "", "RUNNING", "BG_WAIT", *WAITING):
-                entry["status"] = "DONE"
+            prior = entry.get("status")
+            if prior == "BG_WAIT" and "notFullyIdle" not in state:
+                continue
+            next_status = "BG_WAIT" if state.get("notFullyIdle") else "DONE"
+            if prior != next_status:
+                entry["status"] = next_status
                 entry["statusSince"] = upd
+                if prior in ACTIVE and next_status == "DONE" and ts - upd <= RECENT_FINISH:
+                    entry["unread"] = True
+        entry.setdefault("status", "IDLE")
         entry["updatedAt"] = max(entry.get("updatedAt", 0), upd)
         sessions[cid] = entry
     if changed:
@@ -350,6 +367,26 @@ def remember_title_request(entry: dict, preview: str) -> None:
         entry["titleHints"] = [hints[0], *recent[-2:], hint]
 
 
+def ignore_callback(entry, event, payload, turn_id, raw_task, ts):
+    """A session can remain open for hours after its last finished turn."""
+    prev = entry.get("status")
+    if event == "SessionStart":
+        return bool(entry)
+    if turn_id and entry.get("turnId") and turn_id != entry["turnId"]:
+        return True
+    if ts < entry.get("updatedAt", 0):
+        return True
+    if prev in ("DONE", "ERROR", "CANCELED"):
+        return event in ("SessionEnd", "Stop", "Interrupt", "PostToolUse")
+    if event == "PostToolUse":
+        return prev == "BG_WAIT" or (prev == "RUNNING" and ts - entry.get("updatedAt", 0) < 5)
+    if event == "SessionEnd" and prev in (None, "IDLE"):
+        # Closing a workspace (including one cleared from the HUD) is not work.
+        return (not raw_task and not payload.get("error") and payload.get("fullyIdle", True)
+                and not payload.get("terminationReason"))
+    return False
+
+
 def update_state(payload: dict, source: str = "antigravity") -> None:
     if os.environ.get("CLAWD_TITLE_WORKER") == "1":
         return  # A background title generator must never create its own card.
@@ -359,6 +396,10 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
         return
     if source == "claude" and payload.get("agent_id"):
         return  # Nested tools share a session ID with the main conversation.
+    if source == "antigravity" and event == "PreToolUse":
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        if (tool_call.get("name") or payload.get("tool_name")) != "ask_question":
+            return
     if source in ("codex", "claude") and not str(cid).startswith(source + ":"):
         cid = f"{source}:{cid}"
 
@@ -377,7 +418,6 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
 
         entry = sessions.get(cid, {})
         prev_status = entry.get("status", "")
-        prev_updated = entry.get("updatedAt")
 
         ws = short_workspace(payload)
         ws_full = (payload.get("workspacePaths") or [payload.get("cwd") or ""])[0]
@@ -438,6 +478,24 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
             return
         if not attachment:
             raw_task = preview
+        if source != "claude":
+            turn_id = payload.get("turn_id") or payload.get("turnId")
+            if user_turn:
+                if turn_id:
+                    entry["turnId"] = turn_id
+                else:
+                    entry.pop("turnId", None)
+            elif ignore_callback(entry, event, payload, turn_id, raw_task, ts):
+                return
+            elif event == "SessionEnd" and prev_status in ("RUNNING", "BG_WAIT"):
+                # The HUD may have been offline when the actual Stop was lost.
+                recovered = confirmed_finishes({cid: entry}, ts)
+                if recovered:
+                    sessions.update(recovered)
+                    write_state(sessions, ts)
+                    return
+        elif event == "PostToolUse" and prev_status == "RUNNING" and ts - entry.get("updatedAt", 0) < 5:
+            return
         task = clean_text(str(raw_task or entry.get("task") or ""))
         model = payload.get("modelName") or payload.get("model") or entry.get("model") or ""
         transcript_path = payload.get("transcriptPath") or payload.get("transcript_path") or ""
@@ -501,25 +559,17 @@ def update_state(payload: dict, source: str = "antigravity") -> None:
                 except Exception:
                     pass
 
-        elif source == "antigravity" and event == "PreToolUse":
-            tool_call = payload.get("toolCall")
-            tool_name = (tool_call.get("name") if isinstance(tool_call, dict) else "") or payload.get("tool_name") or ""
-            if tool_name != "ask_question":
-                return
-            if prev_status != "WAITING_FOR_INPUT":
-                entry["statusSince"] = ts
-                append_event(ts, "WAITING_FOR_INPUT", entry.get("workspace", ws), cid, task)
-            entry["status"] = "WAITING_FOR_INPUT"
-
-        elif source == "claude" and event in ("PermissionRequest", "WaitingForInput"):
+        elif (source == "claude" and event in ("PermissionRequest", "WaitingForInput")) or (
+            source == "antigravity" and event == "PreToolUse"
+        ):
             status = "WAITING_FOR_APPROVAL" if event == "PermissionRequest" else "WAITING_FOR_INPUT"
             if status != prev_status:
                 entry["statusSince"] = ts
+                if source == "antigravity":
+                    append_event(ts, status, entry.get("workspace", ws), cid, task)
             entry["status"] = status
 
         elif event == "PostToolUse":
-            if prev_status == "RUNNING" and (ts - float(prev_updated or 0)) < 5.0:
-                return
             entry["status"] = "RUNNING"
             if prev_status in WAITING:
                 entry["statusSince"] = entry.get("turnStartTs", ts)
@@ -669,6 +719,7 @@ def sync_only() -> None:
             raise ValueError("Unexpected session cache format")
         filter_existing(sessions, ts)
         sync_from_ls(sessions, ts)
+        sessions.update(confirmed_finishes(sessions, ts, repair_shutdowns=True))
         write_state(sessions, ts)
 
 
@@ -696,7 +747,7 @@ def main() -> None:
         pass
 
     # Always emit valid JSON and never block the agent loop.
-    if source == "antigravity" and event in ("Stop", "PreToolUse"):
+    if source == "antigravity" and event in ("PreToolUse", "Stop"):
         sys.stdout.write('{"decision": "allow"}\n')
     else:
         sys.stdout.write("{}\n")

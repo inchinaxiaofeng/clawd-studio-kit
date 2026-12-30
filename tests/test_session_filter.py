@@ -1,4 +1,5 @@
 """Exercise collection, sync and both report readers in a private test HOME."""
+from contextlib import closing
 from datetime import datetime
 import json
 import os
@@ -100,15 +101,93 @@ class SessionFilter(unittest.TestCase):
         self.emit("card", "UserPromptSubmit", prompt="解释一下 ## My request: 这行")
         self.assertEqual(self.visible()["codex:card"]["requestPreview"], "解释一下 ## My request: 这行")
 
-    def test_end_with_project_task_or_error_survives_sync(self):
+    def test_shutdown_alone_cannot_recreate_a_cleared_project(self):
         self.emit("project", "SessionEnd", cwd="/work/demo")
         self.emit("task", "SessionEnd", cwd="/", prompt="real")
         self.emit("error", "SessionEnd", cwd="/", error="failed")
         self.emit("bg", "SessionEnd", cwd="/", fullyIdle=False)
         self.hook["sync_only"]()
+        self.assertNotIn("codex:project", self.visible())
         self.assertEqual({k: v["status"] for k, v in self.visible().items()},
-                         {"codex:project": "DONE", "codex:task": "DONE",
+                         {"codex:task": "DONE",
                           "codex:error": "ERROR", "codex:bg": "BG_WAIT"})
+
+    def test_late_callbacks_do_not_replay_a_finish_or_end_the_next_turn(self):
+        for source, start in [("codex", "UserPromptSubmit"), ("antigravity", "PreInvocation")]:
+            key = "codex:card" if source == "codex" else "card"
+            self.emit("card", start, source, turn_id="first", prompt="one")
+            self.emit("card", "Stop", source, turn_id="first")
+            before = self.visible()
+            before[key]["unread"] = False
+            self.state.write_text(json.dumps({"sessions": before}))
+            feed = self.hook["EVENTS_FILE"].read_bytes()
+            for event in ("PostToolUse", "SessionEnd", "SessionStart", "Stop"):
+                self.emit("card", event, source, cwd="/work/project")
+            self.assertEqual(before, self.visible())
+            self.assertEqual(self.hook["EVENTS_FILE"].read_bytes(), feed)
+            self.emit("card", start, source, turn_id="next", prompt="two")
+            self.emit("card", "Stop", source, turn_id="first")
+            self.assertEqual(self.visible()[key]["status"], "RUNNING")
+            self.emit("card", "Stop", source, turn_id="next")
+            self.assertTrue(self.visible()[key]["unread"])
+
+    def test_tool_throttle_compares_the_previous_hook_and_preserves_background(self):
+        with patch("time.time", return_value=100):
+            self.emit("card", "PreInvocation", "antigravity")
+        for ts, expected in [(101, 100), (106, 106)]:
+            with patch("time.time", return_value=ts):
+                self.emit("card", "PostToolUse", "antigravity")
+            self.assertEqual(self.visible()["card"]["updatedAt"], expected)
+        self.emit("card", "Stop", "antigravity", fullyIdle=False)
+        self.emit("card", "PostToolUse", "antigravity")
+        self.assertEqual(self.visible()["card"]["status"], "BG_WAIT")
+        self.emit("card", "Stop", "antigravity", fullyIdle=True)
+        self.assertEqual(self.visible()["card"]["status"], "DONE")
+
+    def test_history_repairs_shutdown_time_and_only_finishes_the_current_turn(self):
+        segment = "00000000-0000-0000-0000-000000000002"
+        with closing(sqlite3.connect(self.home / "state_5.sqlite")) as db, db:
+            db.execute("CREATE TABLE threads(id, rollout_path)")
+            db.executemany("INSERT INTO threads VALUES (?,?)", [
+                ("old", "/rollout-old.jsonl"), ("busy", "/rollout-busy.jsonl"),
+                ("rotated", f"/rollout-rotated_{segment}.jsonl")])
+        with closing(sqlite3.connect(self.home / "thread_history_1.sqlite")) as db, db:
+            db.execute("CREATE TABLE thread_turns(thread_id, turn_id, rollout_ordinal, status, completed_at)")
+            db.executemany("INSERT INTO thread_turns VALUES (?,?,?,?,?)", [
+                ("old", "one", 1, "completed", 200), ("busy", "one", 1, "completed", 200),
+                ("busy", "two", 2, "inProgress", None), (segment, "latest", 1, "completed", 990)])
+        old = dict(status="DONE", lastEvent="SessionEnd", turnStartTs=100, updatedAt=900, unread=False)
+        rows = {"codex:old": old, "codex:busy": dict(status="RUNNING", updatedAt=150),
+                "codex:rotated": dict(status="RUNNING", updatedAt=950, turnId="other")}
+        with patch.dict(os.environ, CODEX_HOME=str(self.home)):
+            repair = self.hook["confirmed_finishes"]
+            self.assertEqual(repair(rows, 1000), {})
+            rows["codex:rotated"]["turnId"] = "latest"
+            fixed = repair(rows, 1000, repair_shutdowns=True)
+        self.assertEqual(set(fixed), {"codex:old", "codex:rotated"})
+        self.assertFalse(fixed["codex:old"]["unread"])
+        self.assertEqual(fixed["codex:old"]["updatedAt"], 200)
+        self.assertTrue(fixed["codex:rotated"]["unread"])
+        self.assertEqual(fixed["codex:rotated"]["statusSince"], 990)
+
+    def test_older_agy_snapshot_cannot_finish_a_newer_turn(self):
+        rows = {"one": dict(status="RUNNING", updatedAt=100)}
+        state = {"runState": "RUN_STATE_IDLE", "updateTime": "1970-01-01T00:01:30Z"}
+        with patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS="localhost", ANTIGRAVITY_CSRF_TOKEN="fixture"), \
+             patch("urllib.request.urlopen") as request:
+            def sync():
+                request.return_value.__enter__.return_value.read.return_value = json.dumps(
+                    {"conversations": [{"id": "one", "state": state}]}).encode()
+                self.hook["sync_from_ls"](rows, 180)
+            sync()
+            self.assertEqual(rows["one"], dict(status="RUNNING", updatedAt=100))
+            state.update(updateTime="1970-01-01T00:02:00Z", notFullyIdle=True)
+            sync()
+            self.assertEqual(rows["one"]["status"], "BG_WAIT")
+            state.update(updateTime="1970-01-01T00:02:30Z", notFullyIdle=False)
+            sync()
+            self.assertEqual(rows["one"]["statusSince"], 150)
+            self.assertTrue(rows["one"]["unread"])
 
     def test_sync_prunes_only_the_matching_empty_end_and_is_idempotent(self):
         self.state.parent.mkdir(exist_ok=True)

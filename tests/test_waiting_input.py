@@ -1,5 +1,6 @@
 """Tests for Antigravity ask_question and Codex request_user_input waiting states."""
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -100,9 +101,12 @@ class WaitingInputTests(unittest.TestCase):
         self.assertEqual(sessions[AGY_ID]["task"], "确认架构方案")
 
         # LS polling RUN_STATE_RUNNING must not clobber WAITING_FOR_INPUT.
+        def stamp(delta):
+            return datetime.fromtimestamp(sessions[AGY_ID]["updatedAt"] + delta, timezone.utc).isoformat()
+
         fake_resp = json.dumps({"conversations": [{
             "id": AGY_ID,
-            "state": {"runState": "RUN_STATE_RUNNING", "updateTime": "2026-12-26T15:00:00Z"},
+            "state": {"runState": "RUN_STATE_RUNNING", "updateTime": stamp(1)},
             "annotations": {"title": "架构讨论"},
         }]}).encode("utf-8")
 
@@ -134,7 +138,7 @@ class WaitingInputTests(unittest.TestCase):
         sessions[AGY_ID]["status"] = "WAITING_FOR_INPUT"
         idle_resp = json.dumps({"conversations": [{
             "id": AGY_ID,
-            "state": {"runState": "RUN_STATE_IDLE", "updateTime": "2026-12-26T15:05:00Z"},
+            "state": {"runState": "RUN_STATE_IDLE", "updateTime": stamp(1)},
         }]}).encode("utf-8")
         fake_resp = idle_resp
         with patch.dict(os.environ, ANTIGRAVITY_LS_ADDRESS="127.0.0.1:9", ANTIGRAVITY_CSRF_TOKEN="tok"), \

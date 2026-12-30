@@ -26,8 +26,8 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clawd_daily_db as db  # noqa: E402
 import clawd_reports  # noqa: E402
-from clawd_sessions import (ACTIVE, WAITING, CodexWaitMonitor, add_card_labels,
-                            replace_cache, session_lock)  # noqa: E402
+from clawd_sessions import (ACTIVE, CodexWaitMonitor, RECENT_FINISH, add_card_labels, confirmed_finishes,  # noqa: E402
+                            replace_cache, session_lock)
 
 CACHE_DIR = Path.home() / ".cache"
 STATE_FILE = CACHE_DIR / "agy-sessions.json"
@@ -157,8 +157,27 @@ def decide_inbox(action, body):
     return 200, "已确认。" if action == "accept" else "已忽略。"
 
 
-STATUS_ORDER = {"WAITING_FOR_INPUT": -1, "WAITING_FOR_APPROVAL": -1,
+STATUS_ORDER = {"WAITING_FOR_INPUT": -2, "WAITING_FOR_APPROVAL": -2,
                 "RUNNING": 0, "BG_WAIT": 1, "ERROR": 2, "DONE": 3, "CANCELED": 4, "IDLE": 5}
+
+
+def reconcile_sessions(snapshot, now):
+    # Query outside the hook lock. A new turn, read acknowledgement or clear
+    # that landed during the lookup wins over this snapshot.
+    updates = confirmed_finishes(snapshot, now)
+    if not updates:
+        return snapshot
+    with session_lock(LOCK_FILE):
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        current = data["sessions"]
+        unchanged = {k: v for k, v in updates.items() if current.get(k) == snapshot[k]}
+        if unchanged:
+            current.update(unchanged)
+            data["updatedAt"] = now
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            replace_cache(tmp, STATE_FILE)
+        return current
 
 
 def load_sessions(*, suggest=False) -> list:
@@ -171,6 +190,10 @@ def load_sessions(*, suggest=False) -> list:
         except Exception:
             sessions = {}
     now = time.time()
+    try:
+        sessions = reconcile_sessions(sessions, now)
+    except (OSError, ValueError, KeyError):
+        pass  # A read-only cache can still serve the last valid hook snapshot.
     cutoff = now - 24 * 3600
     items = [
         it for it in sessions.values()
@@ -180,8 +203,16 @@ def load_sessions(*, suggest=False) -> list:
         CODEX_WAIT.apply(items, now=now)
     except Exception:
         pass
-    items.sort(key=lambda it: (STATUS_ORDER.get(it.get("status", "IDLE"), 99), -(it.get("updatedAt", 0))))
-    visible = [item for i, item in enumerate(items) if i < 10 or item.get("status") in WAITING]
+    # Select by activity before grouping. Finishing must not evict a card
+    # from the very snapshot in which the island detects RUNNING -> DONE.
+    def recent(item):
+        return (item.get("status") in ("DONE", "ERROR", "CANCELED")
+                and item.get("statusSince", 0) >= now - RECENT_FINISH)
+
+    items.sort(key=lambda it: -it.get("updatedAt", 0))
+    visible = [it for i, it in enumerate(items)
+               if i < 10 or it.get("status") in ACTIVE or recent(it)]
+    visible.sort(key=lambda it: -1 if recent(it) else STATUS_ORDER.get(it.get("status"), 99))
     manual = {}
     add_card_labels(visible, manual)
     if TITLE_SERVICE is not None:

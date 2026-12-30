@@ -1,6 +1,6 @@
 """Isolated web HUD. Real renderer and SQLite, fake model CLIs and file opener."""
-from datetime import datetime
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 import json
 import os
@@ -289,7 +289,7 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
         self.assertEqual(target, ids[9])
 
         # Another conversation becomes active while the native app navigates.
-        sessions[ids[10]]["status"] = "RUNNING"
+        sessions[ids[10]].update(status="RUNNING", updatedAt=time.time(), unread=False)
         self.state.write_text(json.dumps({"sessions": sessions}))
         with urlopen(self.url + "/api/state", timeout=3) as response:
             visible = json.load(response)["sessions"]
@@ -300,6 +300,56 @@ else: print('<html><body>synthetic report <a href="https://example.org/reference
                 sessions[cid]["unread"] = False
                 self.assertEqual(json.loads(self.state.read_text())["sessions"], sessions)
             launch.assert_not_called()
+
+    def test_fresh_finishes_stay_visible_even_with_ten_other_running_cards(self):
+        now = time.time()
+        rows = {str(i): dict(id=str(i), status="RUNNING", updatedAt=now - i) for i in range(14)}
+        rows["old"] = dict(id="old", status="DONE", unread=True, updatedAt=now-500)
+        for key in ("codex:example", "agy"):
+            rows[key] = dict(id=key, status="RUNNING", updatedAt=now-310)
+        self.state.write_text(json.dumps({"sessions": rows}))
+        before = {row["id"] for row in self.hud["load_sessions"]()}
+        self.assertEqual(before, set(rows) - {"old"})
+        for key in ("codex:example", "agy"):
+            rows[key].update(status="DONE", statusSince=now-15, updatedAt=now-15, unread=True)
+        self.state.write_text(json.dumps({"sessions": rows}))
+        with urlopen(self.url + "/api/state", timeout=3) as response:
+            after = json.load(response)["sessions"]
+        self.assertEqual({row["id"] for row in after}, before)
+        self.assertEqual({row["id"] for row in after[:2]}, {"codex:example", "agy"})
+
+    def test_agy_idle_recovery_requires_a_newer_fully_idle_record(self):
+        now = time.time()
+        path = self.root / ".gemini/antigravity"
+        path.mkdir()
+        states = [("done", 10, 0), ("old", 360, 0), ("prior", 400, 0), ("busy", 10, 1)]
+        with closing(sqlite3.connect(path / "conversation_summaries.db")) as db, db:
+            db.execute("CREATE TABLE conversation_summaries(conversation_id,status,last_modified_time,not_fully_idle,killed)")
+            db.executemany("INSERT INTO conversation_summaries VALUES (?,'CASCADE_RUN_STATUS_IDLE',?,?,0)", [
+                (key, datetime.fromtimestamp(now-age).astimezone().isoformat(), busy)
+                for key, age, busy in states])
+        rows = {k: dict(id=k, status="RUNNING", updatedAt=now-370, unread=False) for k, _, _ in states}
+        rows["busy"]["status"] = "BG_WAIT"
+        self.state.write_text(json.dumps({"sessions": rows}))
+        recovered = {r["id"]: r for r in self.hud["load_sessions"]()}
+        self.assertEqual(recovered["done"]["status"], "DONE")
+        self.assertTrue(recovered["done"]["unread"])
+        self.assertAlmostEqual(recovered["old"]["statusSince"], now-360, places=4)
+        self.assertFalse(recovered["old"]["unread"])
+        self.assertEqual(recovered["prior"]["status"], "RUNNING")
+        self.assertEqual(recovered["busy"]["status"], "BG_WAIT")
+        self.native_ack("done")
+        self.assertFalse(next(r for r in self.hud["load_sessions"]() if r["id"] == "done")["unread"])
+
+    def test_index_repair_cannot_replace_a_concurrent_new_turn(self):
+        old = dict(id="x", status="RUNNING", updatedAt=100)
+        new = dict(old, updatedAt=300, task="new")
+        self.state.write_text(json.dumps({"sessions": {"x": new}}))
+        with patch.dict(self.hud["reconcile_sessions"].__globals__, {
+                "confirmed_finishes": lambda *_: {"x": dict(old, status="DONE")}}):
+            current = self.hud["reconcile_sessions"]({"x": old}, 301)
+        self.assertEqual(current["x"], new)
+        self.assertEqual(json.loads(self.state.read_text())["sessions"]["x"], new)
 
     def test_report_errors(self):
         with patch.dict(self.hud["REPORT_STATE"], busy=True):
